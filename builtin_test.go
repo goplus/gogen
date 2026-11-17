@@ -1052,7 +1052,7 @@ func TestBinaryOp(t *testing.T) {
 		{CVal: a},
 		{CVal: constant.MakeInt64(3)},
 	}
-	if cval := binaryOp(nil, token.SHR, args); constant.Val(cval) != int64(1) {
+	if cval, err := binaryOp(nil, token.SHR, args); err != nil || constant.Val(cval) != int64(1) {
 		t.Fatal("binaryOp failed:", cval)
 	}
 	b := constant.MakeFromLiteral("1e100", token.FLOAT, 0)
@@ -1075,6 +1075,7 @@ func TestBinaryOp2(t *testing.T) {
 }
 
 func TestBinaryOpIssue805(t *testing.T) {
+	pkg := NewPackage("", "main", nil)
 	a := constant.MakeInt64(5)
 	b := constant.MakeInt64(3)
 	c := constant.MakeInt64(1)
@@ -1082,16 +1083,22 @@ func TestBinaryOpIssue805(t *testing.T) {
 		{CVal: a, Type: types.Typ[types.UntypedInt]},
 		{CVal: b, Type: types.Typ[types.UntypedInt]},
 	}
-	a_div_b := binaryOp(nil, token.QUO, args)
+	a_div_b, err := binaryOp(pkg.CB(), token.QUO, args)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ret := doBinaryOp(a_div_b, token.NEQ, c, nil)
 	if constant.BoolVal(ret) {
 		t.Fatal("TestBinaryOp failed:", a_div_b, c)
 	}
 	args2 := []*Element{
-		{CVal: a},
-		{CVal: b},
+		{CVal: a, Type: types.Typ[types.UntypedFloat]},
+		{CVal: b, Type: types.Typ[types.UntypedFloat]},
 	}
-	a_div_b2 := binaryOp(nil, token.QUO, args2)
+	a_div_b2, err := binaryOp(pkg.CB(), token.QUO, args2)
+	if err != nil {
+		t.Fatal(err)
+	}
 	a_div_b3 := constant.BinaryOp(a, token.QUO, b)
 	ret2 := doBinaryOp(a_div_b2, token.NEQ, a_div_b3, nil)
 	if constant.BoolVal(ret2) {
@@ -1263,100 +1270,133 @@ func TestMaxConst(t *testing.T) {
 	})
 }
 
-func TestTryBuiltinCall(t *testing.T) {
-	t.Run("Min", func(t *testing.T) {
-		fn := &internal.Elem{Val: ident("min")}
-		args := []*internal.Elem{
-			{CVal: constant.MakeInt64(5)},
-			{CVal: constant.MakeInt64(3)},
-		}
-		result := tryBuiltinCall(fn, args, true)
-		if result == nil || !constant.Compare(result, token.EQL, constant.MakeInt64(3)) {
-			t.Fatal("tryBuiltinCall min failed:", result)
-		}
-	})
-
-	t.Run("Max", func(t *testing.T) {
-		fn := &internal.Elem{Val: ident("max")}
-		args := []*internal.Elem{
-			{CVal: constant.MakeInt64(5)},
-			{CVal: constant.MakeInt64(3)},
-		}
-		result := tryBuiltinCall(fn, args, true)
-		if result == nil || !constant.Compare(result, token.EQL, constant.MakeInt64(5)) {
-			t.Fatal("tryBuiltinCall max failed:", result)
-		}
-	})
-
-	t.Run("UnknownFuncCanfail", func(t *testing.T) {
-		fn := &internal.Elem{Val: ident("unknown")}
-		args := []*internal.Elem{
-			{CVal: constant.MakeInt64(5)},
-		}
-		result := tryBuiltinCall(fn, args, true)
-		if result != nil {
-			t.Fatal("tryBuiltinCall unknown with canfail=true should return nil:", result)
-		}
-	})
-
-	t.Run("UnknownFuncPanic", func(t *testing.T) {
-		defer func() {
-			if r := recover(); r == nil {
-				t.Fatal("tryBuiltinCall unknown with canfail=false should panic")
+func TestSharedBuiltinFolding(t *testing.T) {
+	for _, mode := range []struct {
+		name         string
+		reinitialize bool
+	}{
+		{name: "ReinitializeShared", reinitialize: true},
+		{name: "ReuseInitialized"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			builtin := types.NewPackage("", "")
+			for i := range 2 {
+				pkg := NewPackage("", "main", &Config{
+					NewBuiltin: func(pkg *Package, conf *Config) *types.Package {
+						if i == 0 || mode.reinitialize {
+							InitBuiltin(pkg, builtin, conf)
+						}
+						return builtin
+					},
+				})
+				scope := pkg.Types.Scope()
+				ref := pkg.Builtin().Ref
+				pkg.NewConstStart(scope, token.NoPos, nil, "minimum").
+					Val(ref("min")).Val(1).Val(2).Call(2).EndInit(1)
+				pkg.NewConstStart(scope, token.NoPos, nil, "realPart").
+					Val(ref("real")).Val(ref("complex")).Val(3).Val(4).
+					Call(2).Call(1).EndInit(1)
+				for _, tt := range []struct {
+					name string
+					want int64
+				}{
+					{"minimum", 1},
+					{"realPart", 3},
+				} {
+					value, ok := scope.Lookup(tt.name).(*types.Const)
+					if !ok {
+						t.Fatalf("package %d: %s was not declared as a constant", i+1, tt.name)
+					}
+					if got := value.Val(); !constant.Compare(got, token.EQL, constant.MakeInt64(tt.want)) {
+						t.Errorf("package %d: %s = %v, want %d", i+1, tt.name, got, tt.want)
+					}
+				}
 			}
-		}()
-		fn := &internal.Elem{Val: ident("unknown")}
+		})
+	}
+}
+
+func TestTryBuiltinCall(t *testing.T) {
+	pkg := NewPackage("", "foo", gblConf)
+	t.Run("Real", func(t *testing.T) {
+		fn := toObject(pkg, pkg.Builtin().Ref("real"), nil)
+		args := []*internal.Elem{
+			{CVal: constant.BinaryOp(constant.MakeInt64(5), token.ADD, constant.MakeImag(constant.MakeInt64(3)))},
+		}
+		result := tryBuiltinCall(fn, args)
+		if result == nil || !constant.Compare(result, token.EQL, constant.MakeInt64(5)) {
+			t.Fatal("tryBuiltinCall real failed:", result)
+		}
+	})
+
+	t.Run("Complex", func(t *testing.T) {
+		fn := toObject(pkg, pkg.Builtin().Ref("complex"), nil)
 		args := []*internal.Elem{
 			{CVal: constant.MakeInt64(5)},
+			{CVal: constant.MakeInt64(3)},
 		}
-		tryBuiltinCall(fn, args, false)
+		result := tryBuiltinCall(fn, args)
+		if result == nil || !constant.Compare(constant.Imag(result), token.EQL, constant.MakeInt64(3)) {
+			t.Fatal("tryBuiltinCall complex failed:", result)
+		}
+	})
+
+	t.Run("UnknownFunc", func(t *testing.T) {
+		fn := &internal.Elem{Val: ident("unknown")}
+		if result := builtinCallEvaluator(fn); result != nil {
+			t.Fatal("unknown function has a builtin evaluator:", result)
+		}
+	})
+
+	t.Run("SameSignature", func(t *testing.T) {
+		min := pkg.Builtin().Ref("min").(*TemplateFunc)
+		minCopy := *min
+		real := pkg.Builtin().Ref("real").(*types.Func)
+		realCopy := types.NewFunc(token.NoPos, real.Pkg(), real.Name(), real.Signature())
+		for _, obj := range []types.Object{&minCopy, realCopy} {
+			if got := builtinCallEvaluator(toObject(pkg, obj, nil)); got != nil {
+				t.Errorf("copied %s has a builtin evaluator: %v", obj.Name(), got)
+			}
+		}
 	})
 
 	t.Run("NonIdent", func(t *testing.T) {
 		fn := &internal.Elem{Val: &ast.SelectorExpr{}}
-		args := []*internal.Elem{
-			{CVal: constant.MakeInt64(5)},
-		}
-		result := tryBuiltinCall(fn, args, true)
-		if result != nil {
-			t.Fatal("tryBuiltinCall non-ident should return nil:", result)
+		if result := builtinCallEvaluator(fn); result != nil {
+			t.Fatal("selector has a builtin evaluator:", result)
 		}
 	})
+}
 
-	t.Run("NilCVal", func(t *testing.T) {
-		fn := &internal.Elem{Val: ident("min")}
-		args := []*internal.Elem{
-			{CVal: constant.MakeInt64(5)},
-			{CVal: nil},
-		}
-		result := tryBuiltinCall(fn, args, true)
-		if result != nil {
-			t.Fatal("tryBuiltinCall with nil CVal should return nil:", result)
-		}
-	})
-
-	t.Run("ZeroArgs", func(t *testing.T) {
-		fn := &internal.Elem{Val: ident("min")}
-		args := []*internal.Elem{}
-		result := tryBuiltinCall(fn, args, true)
-		if result != nil {
-			t.Fatal("tryBuiltinCall with zero args should return nil:", result)
-		}
-	})
-
-	t.Run("ComplexArgs", func(t *testing.T) {
-		c1 := constant.BinaryOp(constant.MakeFloat64(1), token.ADD, constant.MakeImag(constant.MakeFloat64(2)))
-		c2 := constant.BinaryOp(constant.MakeFloat64(2), token.ADD, constant.MakeImag(constant.MakeFloat64(3)))
-		fn := &internal.Elem{Val: ident("min")}
-		args := []*internal.Elem{
-			{CVal: c1},
-			{CVal: c2},
-		}
-		result := tryBuiltinCall(fn, args, true)
-		if result != nil {
-			t.Fatal("tryBuiltinCall with complex args should return nil:", result)
-		}
-	})
+func TestFoldMinMax(t *testing.T) {
+	pkg := NewPackage("", "foo", gblConf)
+	fn := toObject(pkg, pkg.Builtin().Ref("min"), nil)
+	for _, tt := range []struct {
+		name string
+		args []*internal.Elem
+	}{
+		{name: "NoArgs"},
+		{
+			name: "NonConstantArg",
+			args: []*internal.Elem{
+				toExpr(pkg, 5, nil),
+				{Type: types.Typ[types.Int]},
+			},
+		},
+		{
+			name: "UnknownConstant",
+			args: []*internal.Elem{
+				toExpr(pkg, 5, nil),
+				{Type: types.Typ[types.UntypedInt], CVal: constant.MakeUnknown()},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if result, err := foldMinMax(pkg, fn, tt.args); result != nil || err != nil {
+				t.Fatalf("foldMinMax = %v, %v, want nil, nil", result, err)
+			}
+		})
+	}
 }
 
 func TestUnsafe(t *testing.T) {
