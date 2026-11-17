@@ -1638,30 +1638,23 @@ func (p *CodeBuilder) AssignOp(op token.Token, src ...ast.Node) *CodeBuilder {
 	return p
 }
 
-func checkDivisionByZero(cb *CodeBuilder, a, b *internal.Elem) {
-	if a.CVal == nil {
-		if isNormalInt(cb, a) {
-			if c := b.CVal; c != nil {
-				switch c.Kind() {
-				case constant.Int, constant.Float, constant.Complex:
-					if constant.Sign(c) == 0 {
-						pos := getSrcPos(b.Src)
-						end := getSrcEnd(b.Src)
-						cb.panicCodeErrorf(pos, end, "invalid operation: division by zero")
-					}
-				}
+// divisionByZeroError reports a constant zero divisor in constant or integer division.
+func divisionByZeroError(cb *CodeBuilder, a, b *internal.Elem, fallback []ast.Node) *CodeError {
+	divisor := b.CVal
+	if divisor == nil || (a.CVal == nil && !isNormalInt(cb, a)) {
+		return nil
+	}
+	switch divisor.Kind() {
+	case constant.Int, constant.Float, constant.Complex:
+		if constant.Sign(divisor) == 0 {
+			src := b.Src
+			if !getSrcPos(src).IsValid() && len(fallback) != 0 {
+				src = fallback[0]
 			}
-		}
-	} else if c := b.CVal; c != nil {
-		switch c.Kind() {
-		case constant.Int, constant.Float, constant.Complex:
-			if constant.Sign(c) == 0 {
-				pos := getSrcPos(b.Src)
-				end := getSrcEnd(b.Src)
-				cb.panicCodeErrorf(pos, end, "invalid operation: division by zero")
-			}
+			return cb.newCodeError(getSrcPos(src), getSrcEnd(src), "invalid operation: division by zero")
 		}
 	}
+	return nil
 }
 
 func callAssignOp(pkg *Package, tok token.Token, args []*internal.Elem, src []ast.Node) target.Stmt {
@@ -1685,7 +1678,10 @@ func callAssignOp(pkg *Package, tok token.Token, args []*internal.Elem, src []as
 	}
 	op := pkg.builtin.Ref(name)
 	if tok == token.QUO_ASSIGN {
-		checkDivisionByZero(&pkg.cb, &internal.Elem{Val: args[0].Val, Type: args[0].Type.(*refType).typ}, args[1])
+		lhs := &internal.Elem{Type: args[0].Type.(*refType).typ}
+		if err := divisionByZeroError(&pkg.cb, lhs, args[1], src); err != nil {
+			panic(err)
+		}
 	}
 	fn := &internal.Elem{
 		Val: ident(op.Name()), Type: op.Type(),
@@ -1872,20 +1868,26 @@ func (p *CodeBuilder) BinaryOp(op token.Token, src ...ast.Node) *CodeBuilder {
 	}
 	if err != nil && !isUserDef {
 		if op == token.QUO {
-			checkDivisionByZero(p, args[0], args[1])
+			if err := divisionByZeroError(p, args[0], args[1], src); err != nil {
+				panic(err)
+			}
 		}
 		if op == token.EQL || op == token.NEQ {
 			if !ComparableTo(pkg, args[0], args[1]) {
 				err = errors.New("mismatched types")
 			} else {
-				ret, err = &internal.Elem{
-					Val: &target.BinaryExpr{
-						X: checkParenExpr(args[0].Val), Op: op,
-						Y: checkParenExpr(args[1].Val),
-					},
-					Type: types.Typ[types.UntypedBool],
-					CVal: binaryOp(p, op, args),
-				}, nil
+				var cval constant.Value
+				cval, err = binaryOp(p, op, args)
+				if err == nil {
+					ret = &internal.Elem{
+						Val: &target.BinaryExpr{
+							X: checkParenExpr(args[0].Val), Op: op,
+							Y: checkParenExpr(args[1].Val),
+						},
+						Type: types.Typ[types.UntypedBool],
+						CVal: cval,
+					}
+				}
 			}
 		} else if lm := pkg.builtin.TryRef(name); lm != nil {
 			ret, err = matchFuncCall(pkg, toObject(pkg, lm, nil), args, 0, 0)
@@ -1896,6 +1898,12 @@ func (p *CodeBuilder) BinaryOp(op token.Token, src ...ast.Node) *CodeBuilder {
 
 	expr := getSrc(src)
 	if err != nil {
+		if codeErr, ok := err.(*CodeError); ok {
+			if pos := getSrcPos(expr); pos.IsValid() {
+				codeErr.Pos, codeErr.End = pos, getSrcEnd(expr)
+			}
+			panic(codeErr)
+		}
 		opstr := xtoken.String(op)
 		src, pos, end := p.loadExpr(expr)
 		if src == "" {
