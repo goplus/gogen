@@ -405,6 +405,27 @@ func maxConst(args []constant.Value) constant.Value {
 	return minMaxConst(args, token.GTR)
 }
 
+// untypedMinMaxType returns the result type of a folded min or max call with
+// only untyped Go constants. BasicKind order gives the numeric promotion order.
+func untypedMinMaxType(pkg *Package, fn *Element, args []*Element) *types.Basic {
+	var builtin Ref
+	if ident, ok := fn.Val.(*target.Ident); ok && (ident.Name == "min" || ident.Name == "max") {
+		builtin = pkg.builtin.TryRef(ident.Name)
+	}
+	if builtin == nil || builtin.Type() != fn.Type {
+		return nil
+	}
+	var kind types.BasicKind
+	for _, arg := range args {
+		typ, ok := arg.Type.(*types.Basic)
+		if !ok || typ.Info()&types.IsUntyped == 0 {
+			return nil
+		}
+		kind = max(kind, typ.Kind())
+	}
+	return types.Typ[kind]
+}
+
 // ----------------------------------------------------------------------------
 
 type basicContract struct {
