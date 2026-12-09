@@ -16,8 +16,10 @@
 package gogen_test
 
 import (
+	"bytes"
 	"go/ast"
 	"go/constant"
+	"go/parser"
 	"go/token"
 	"go/types"
 	"math/big"
@@ -379,6 +381,111 @@ func TestUntypedBigIntUint64(t *testing.T) {
 	domTest(t, pkg, `package main
 
 var a = 1<<64 - 1
+`)
+}
+
+func TestUntypedIntegerUnary(t *testing.T) {
+	for _, config := range []struct {
+		name       string
+		newPackage func() *gogen.Package
+	}{
+		{"Go", func() *gogen.Package { return newMainPackage() }},
+		{"XGo", newXGoMainPackage},
+	} {
+		t.Run(config.name, func(t *testing.T) {
+			for _, tt := range []struct {
+				name        string
+				op          token.Token
+				input, want string
+			}{
+				{"Negation", token.SUB, "9223372036854775808", "-9223372036854775808"},
+				{"Identity", token.ADD, "18446744073709551615", "18446744073709551615"},
+				{"Complement", token.XOR, "9223372036854775808", "-9223372036854775809"},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					pkg := config.newPackage()
+					cb := pkg.NewConstStart(pkg.Types.Scope(), token.NoPos, nil, "value")
+					got := cb.Val(&ast.BasicLit{Kind: token.INT, Value: tt.input}).UnaryOp(tt.op).Get(-1)
+					if got.Type != types.Typ[types.UntypedInt] || got.CVal == nil || got.CVal.ExactString() != tt.want {
+						t.Errorf("got type %v and value %v, want untyped int %s", got.Type, got.CVal, tt.want)
+					}
+					cb.EndInit(1)
+					domTest(t, pkg, "package main\n\nconst value = "+tt.op.String()+tt.input+"\n")
+				})
+			}
+		})
+	}
+}
+
+func TestUntypedIntegerUnaryConversion(t *testing.T) {
+	pkg := newXGoMainPackage()
+	wantType := types.Typ[types.Int64]
+	pkg.CB().NewVarStart(nil, "value").
+		Typ(wantType).
+		Val(&ast.BasicLit{Kind: token.INT, Value: "9223372036854775808"}).
+		UnaryOp(token.SUB).Call(1).EndInit(1)
+
+	var source bytes.Buffer
+	if err := pkg.WriteTo(&source); err != nil {
+		t.Fatal(err)
+	}
+
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", source.Bytes(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked, err := new(types.Config).Check("main", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	obj := checked.Scope().Lookup("value")
+	value, ok := obj.(*types.Var)
+	if !ok || !types.Identical(value.Type(), wantType) {
+		t.Errorf("value = %v, want a variable of type %v", obj, wantType)
+	}
+}
+
+func TestUntypedBigIntUnary(t *testing.T) {
+	pkg := newXGoMainPackage()
+	builtin := pkg.Import("github.com/goplus/gogen/internal/builtin")
+	wantType := builtin.Ref("XGo_untyped_bigint").Type()
+	cb := pkg.CB().NewVarStart(nil, "value")
+	got := cb.UntypedBigInt(big.NewInt(3)).UnaryOp(token.SUB).Get(-1)
+	if got.Type != wantType || got.CVal == nil || got.CVal.ExactString() != "-3" {
+		t.Errorf("got type %v and value %v, want %v -3", got.Type, got.CVal, wantType)
+	}
+	cb.EndInit(1)
+	domTest(t, pkg, `package main
+
+import (
+	"github.com/goplus/gogen/internal/builtin"
+	"math/big"
+)
+
+var value = builtin.XGo_bigint_Init__1(big.NewInt(-3))
+`)
+}
+
+func TestUntypedBigRatUnary(t *testing.T) {
+	pkg := newXGoMainPackage()
+	builtin := pkg.Import("github.com/goplus/gogen/internal/builtin")
+	wantType := builtin.Ref("XGo_untyped_bigrat").Type()
+	cb := pkg.CB().NewVarStart(nil, "value")
+	got := cb.UntypedBigRat(big.NewRat(1, 3)).UnaryOp(token.SUB).Get(-1)
+	if got.Type != wantType || got.CVal == nil || got.CVal.ExactString() != "-1/3" {
+		t.Errorf("got type %v and value %v, want %v -1/3", got.Type, got.CVal, wantType)
+	}
+	cb.EndInit(1)
+	domTest(t, pkg, `package main
+
+import (
+	"github.com/goplus/gogen/internal/builtin"
+	"math/big"
+)
+
+var value = builtin.XGo_bigrat_Init__2(big.NewRat(-1, 3))
 `)
 }
 
