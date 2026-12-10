@@ -402,13 +402,17 @@ func (p *TemplateSignature) instantiate(pkg *Package, fn *internal.Elem, args []
 			if t.Kind() == types.UntypedInt {
 				switch constant.Val(nargs[i].CVal).(type) {
 				case *big.Int:
-					nargs[i].Type = pkg.utBigInt
+					// The folded unary result may fit a Go integer type
+					// even when the operand exceeds int64.
+					if !p.isUnaryOp() {
+						nargs[i].Type = pkg.utBigInt
+					}
 				}
 			}
 		}
 	}
-	if p.isOp() {
-		// fix binary bigint -> rat
+	// Mixed bigint and bigrat inference examines both operands.
+	if p.isOp() && !p.isUnaryOp() {
 		if args[0].Type == pkg.utBigRat && args[1].Type == pkg.utBigInt {
 			nargs[1] = &internal.Elem{
 				Val:  args[1].Val,
