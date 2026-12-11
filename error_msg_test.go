@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
+	"go/parser"
 	"go/token"
 	"go/types"
 	"path/filepath"
@@ -253,6 +254,21 @@ func TestErrBinaryOp(t *testing.T) {
 				/**/ End().
 				End()
 		})
+}
+
+func TestErrConstantComplexComparison(t *testing.T) {
+	for _, tt := range []struct {
+		name, expression, diagnostic string
+	}{
+		{"ConvertedString", "2i < string(65)", "mismatched types untyped complex and string"},
+		{"ConvertedStringReversed", "string(65) >= 2i", "mismatched types string and untyped complex"},
+		{"TypedString", `2i <= string("A")`, "mismatched types untyped complex and string"},
+		{"NonOrderableComplex", "complex64(1) < complex64(2)", "operator < not defined on complex64"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testConstantBinaryError(t, tt.expression, tt.diagnostic)
+		})
+	}
 }
 
 func TestErrShiftString(t *testing.T) {
@@ -1493,6 +1509,38 @@ func TestErrMinMaxEllipsis(t *testing.T) {
 			if codeErr.Pos != src.Pos() || codeErr.End != src.End() {
 				t.Errorf("error range = [%d, %d), want [%d, %d)", codeErr.Pos, codeErr.End, src.Pos(), src.End())
 			}
+		})
+	}
+}
+
+func TestErrMinMaxConstantArgs(t *testing.T) {
+	for _, tt := range []struct {
+		name, expression, diagnostic string
+	}{
+		{"MixedString", `min(string(65), "B", 1)`, "mismatched types string and untyped int"},
+		{"MixedTypedNumbers", "max(int8(1), int8(2), uint8(3))", "mismatched types int8 and uint8"},
+		{"OverflowingTail", "min(int8(1), int8(2), 256)", "cannot convert constant 256 to type int8"},
+		{"OverflowingHead", "min(256, 1, uint8(2))", "cannot convert constant 256 to type uint8"},
+		{"NonOrderable", "min(float32(1), 0i)", "cannot be ordered"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			expr, err := parser.ParseExpr(tt.expression)
+			if err != nil {
+				t.Fatal(err)
+			}
+			call, ok := expr.(*ast.CallExpr)
+			if !ok {
+				t.Fatalf("want a call expression, got %T", expr)
+			}
+			pkg := newMainPackage()
+			src := source(tt.expression, 2, 5)
+			defer checkConstantCodeError(t, src, tt.diagnostic)
+			cb := pkg.NewConstStart(pkg.Types.Scope(), token.NoPos, nil, "value")
+			emitConstExpr(t, pkg, call.Fun)
+			for _, arg := range call.Args {
+				emitConstExpr(t, pkg, arg)
+			}
+			cb.CallWith(len(call.Args), 0, 0, src).EndInit(1)
 		})
 	}
 }

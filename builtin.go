@@ -308,60 +308,69 @@ func isBasicType(typ types.Type, kind types.BasicKind) bool {
 // ----------------------------------------------------------------------------
 
 type builtinFn struct {
-	fn   any
-	narg int
+	fn any
+}
+
+// builtinFold ties an evaluator to the original builtin object.
+type builtinFold struct {
+	callee    types.Object
+	evaluator *builtinFn
+}
+
+// builtinOverloadFunc carries folding metadata for a builtin overload.
+type builtinOverloadFunc struct {
+	TyOverloadFunc
+	fold builtinFold
 }
 
 var (
-	builtinFns = map[string]builtinFn{
-		"complex": {makeComplex, 2},
-		"real":    {constant.Real, 1},
-		"imag":    {constant.Imag, 1},
-		"min":     {minConst, -1},
-		"max":     {maxConst, -1},
+	builtinFns = map[string]*builtinFn{
+		"complex": {makeComplex},
+		"real":    {constant.Real},
+		"imag":    {constant.Imag},
+		"min":     {minConst},
+		"max":     {maxConst},
 	}
 )
 
-// tryBuiltinCall attempts constant folding for builtin functions.
-// If canfail is false and fn is an identifier but not a known builtin, it panics.
-// If canfail is true, it returns nil for unknown or non-identifier functions.
-func tryBuiltinCall(fn *Element, args []*Element, canfail bool) constant.Value {
-	ident, ok := fn.Val.(*target.Ident)
-	if !ok {
-		return nil
+// builtinEvaluator returns the evaluator owned by obj.
+func builtinEvaluator(obj types.Object) *builtinFn {
+	var fold *builtinFold
+	switch fn := obj.(type) {
+	case *TemplateFunc:
+		fold = fn.fold
+	case *types.Func:
+		typ, _ := sigFuncExType(fn.Signature())
+		if overload, ok := typ.(*builtinOverloadFunc); ok {
+			fold = &overload.fold
+		}
 	}
-	if bfn, ok := builtinFns[ident.Name]; ok {
-		return doBuiltinCall(bfn, args)
-	}
-	if !canfail {
-		panic("builtinCall: unknown function")
+	if fold != nil && fold.callee == obj {
+		return fold.evaluator
 	}
 	return nil
 }
 
-func doBuiltinCall(bfn builtinFn, args []*Element) constant.Value {
-	switch bfn.narg {
-	case 1:
-		a := args[0].CVal
-		return bfn.fn.(func(a constant.Value) constant.Value)(a)
-	case 2:
-		a := args[0].CVal
-		b := args[1].CVal
-		return bfn.fn.(func(a, b constant.Value) constant.Value)(a, b)
-	case -1: // variadic (min/max)
-		if len(args) == 0 {
-			return nil // let matchFuncType report proper error
+// builtinCallEvaluator returns the evaluator recorded on the call target.
+func builtinCallEvaluator(fn *Element) any {
+	if id, ok := fn.Val.(*target.Ident); ok && id.Obj != nil {
+		fold, _ := id.Obj.Data.(*builtinFn)
+		if fold != nil {
+			return fold.fn
 		}
-		cvals := make([]constant.Value, len(args))
-		for i, arg := range args {
-			if arg.CVal == nil {
-				return nil
-			}
-			cvals[i] = arg.CVal
-		}
-		return bfn.fn.(func([]constant.Value) constant.Value)(cvals)
 	}
-	panic("builtinCall: unexpected narg")
+	return nil
+}
+
+// tryBuiltinCall folds a call to an already matched builtin overload.
+func tryBuiltinCall(fn *Element, args []*Element) constant.Value {
+	switch eval := builtinCallEvaluator(fn).(type) {
+	case func(constant.Value) constant.Value:
+		return eval(args[0].CVal)
+	case func(constant.Value, constant.Value) constant.Value:
+		return eval(args[0].CVal, args[1].CVal)
+	}
+	return nil
 }
 
 func makeComplex(re, im constant.Value) constant.Value {
@@ -403,6 +412,62 @@ func minConst(args []constant.Value) constant.Value {
 
 func maxConst(args []constant.Value) constant.Value {
 	return minMaxConst(args, token.GTR)
+}
+
+// foldMinMax validates and evaluates a builtin min or max call with constant arguments.
+func foldMinMax(pkg *Package, fn *Element, args []*Element) (*Element, error) {
+	eval, ok := builtinCallEvaluator(fn).(func([]constant.Value) constant.Value)
+	if !ok || len(args) == 0 {
+		return nil, nil
+	}
+
+	var typ types.Type
+	var kind types.BasicKind
+	for _, arg := range args {
+		if arg.CVal == nil {
+			return nil, nil
+		}
+		if basic, ok := types.Unalias(arg.Type).(*types.Basic); ok && basic.Info()&types.IsUntyped != 0 {
+			kind = max(kind, basic.Kind())
+		} else if typ == nil {
+			typ = arg.Type
+		}
+	}
+	if typ == nil {
+		// BasicKind order gives the numeric promotion order for untyped operands.
+		typ = types.Typ[kind]
+	}
+
+	values := make([]constant.Value, len(args))
+	exprs := make([]target.Expr, len(args))
+	for i, operand := range args {
+		arg := *operand
+		if !getSrcPos(arg.Src).IsValid() {
+			arg.Src = fn.Src
+		}
+		if !isBasicKind(&pkg.cb, &arg, types.IsOrdered) {
+			return nil, pkg.cb.newCodeErrorf(getSrcPos(arg.Src), getSrcEnd(arg.Src),
+				"invalid argument: %v cannot be ordered", arg.Type)
+		}
+		if !types.AssignableTo(arg.Type, typ) {
+			return nil, pkg.cb.newCodeErrorf(getSrcPos(arg.Src), getSrcEnd(arg.Src),
+				"invalid argument: mismatched types %v and %v", typ, arg.Type)
+		}
+		value, err := convertConst(pkg, typ, &arg)
+		if err != nil {
+			return nil, err
+		}
+		values[i], exprs[i] = value, arg.Val
+	}
+	cval := eval(values)
+	if cval == nil {
+		return nil, nil
+	}
+	return &Element{
+		Val:  &target.CallExpr{Fun: fn.Val, Args: exprs},
+		Type: typ,
+		CVal: cval,
+	}, nil
 }
 
 // ----------------------------------------------------------------------------

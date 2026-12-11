@@ -186,7 +186,8 @@ func initBuiltinOps(builtin *types.Package, conf *Config) {
 		name := xgoPrefix + op.name
 		tsig := NewTemplateSignature(tparams, nil, types.NewTuple(params...), results, false, tokFlag)
 		var tfn types.Object = NewTemplateFunc(token.NoPos, builtin, name, tsig)
-		if op.name == "Quo" { // func XGo_Quo(a, b untyped_bigint) untyped_bigrat
+		if op.name == "Quo" && conf.UntypedBigInt != nil && conf.UntypedBigRat != nil {
+			// func XGo_Quo(a, b untyped_bigint) untyped_bigrat
 			a := types.NewParam(token.NoPos, builtin, "a", conf.UntypedBigInt)
 			b := types.NewParam(token.NoPos, builtin, "b", conf.UntypedBigInt)
 			ret := types.NewParam(token.NoPos, builtin, "", conf.UntypedBigRat)
@@ -385,7 +386,11 @@ func initBuiltinFuncs(builtin *types.Package, conf *Config) {
 			results = types.NewTuple(types.NewParam(token.NoPos, builtin, "", typ))
 		}
 		tsig := NewTemplateSignature(tparams, nil, types.NewTuple(params...), results, ellipsis, tokFlagApproxType)
-		var tfn types.Object = NewTemplateFunc(token.NoPos, builtin, fn.name, tsig)
+		template := NewTemplateFunc(token.NoPos, builtin, fn.name, tsig)
+		if eval := builtinFns[fn.name]; eval != nil {
+			template.fold = &builtinFold{callee: template, evaluator: eval}
+		}
+		var tfn types.Object = template
 		switch fn.name {
 		case "append": // append is a special case
 			appendString := NewInstruction(token.NoPos, builtin, "append", appendStringInstr{})
@@ -415,7 +420,13 @@ func initBuiltinFuncs(builtin *types.Package, conf *Config) {
 			newBFunc(builtin, overload.name, overload.fns[1]),
 			newBFunc(builtin, overload.name, overload.fns[2]),
 		}
-		gbl.Insert(NewOverloadFunc(token.NoPos, builtin, overload.name, fns...))
+		ext := &builtinOverloadFunc{
+			TyOverloadFunc: TyOverloadFunc{Funcs: fns},
+			fold:           builtinFold{evaluator: builtinFns[overload.name]},
+		}
+		fn := newFuncEx(token.NoPos, builtin, nil, overload.name, ext)
+		ext.fold.callee = fn
+		gbl.Insert(fn)
 	}
 	// func panic(v any)
 	// func recover() any

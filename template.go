@@ -399,7 +399,7 @@ func (p *TemplateSignature) instantiate(pkg *Package, fn *internal.Elem, args []
 				Src:  args[i].Src,
 			}
 		case *types.Basic:
-			if t.Kind() == types.UntypedInt {
+			if pkg.utBigInt != nil && t.Kind() == types.UntypedInt {
 				switch constant.Val(nargs[i].CVal).(type) {
 				case *big.Int:
 					// The folded unary result may fit a Go integer type
@@ -451,7 +451,8 @@ func newTypeParams(pkg *types.Package, conf *Config, params []typeTParam) []*typ
 // TemplateFunc: template function
 type TemplateFunc struct {
 	*types.Func
-	sig *TemplateSignature
+	sig  *TemplateSignature
+	fold *builtinFold
 }
 
 // NewTemplateFunc creates a template function.

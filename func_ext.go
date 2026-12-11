@@ -91,10 +91,19 @@ const (
 	overloadMethod = "_"
 )
 
-// CheckSigFuncEx retrun hide recv type from func($overloadArgs ...interface{$overloadMethod()})
+// CheckSigFuncEx returns the extension type encoded in sig.
 // The return type can be OverloadType (*TyOverloadFunc, *TyOverloadMethod, *TyOverloadNamed) or
 // *TyTemplateRecvMethod *TyTypeAsParams.
 func CheckSigFuncEx(sig *types.Signature) (types.Type, bool) {
+	typ, ok := sigFuncExType(sig)
+	if overload, isBuiltin := typ.(*builtinOverloadFunc); isBuiltin {
+		typ = &overload.TyOverloadFunc
+	}
+	return typ, ok
+}
+
+// sigFuncExType returns the receiver type carrying the raw signature extension.
+func sigFuncExType(sig *types.Signature) (types.Type, bool) {
 	if sig.Params().Len() == 1 {
 		if param := sig.Params().At(0); param.Name() == overloadArgs {
 			if typ, ok := param.Type().(*types.Interface); ok && typ.NumExplicitMethods() == 1 {
