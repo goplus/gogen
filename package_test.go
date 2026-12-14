@@ -619,15 +619,23 @@ func main() {
 }
 
 func TestConstDefsOverflow(t *testing.T) {
-	for _, name := range []string{"First", "Next"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		expr string
+		next bool
+	}{
+		{name: "First", expr: "1e40"},
+		{name: "Next", expr: "3e38 + iota*1e38", next: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			pkg := newMainPackage()
+			src := source(tt.expr, 2, 17)
 			var defs *gogen.ConstDefs
-			if name == "Next" {
+			if tt.next {
 				defs = pkg.NewConstDefs(pkg.Types.Scope()).New(func(cb *gogen.CodeBuilder) int {
 					cb.Val(&ast.BasicLit{Kind: token.FLOAT, Value: "3e38"}).
 						Val(ctxRef(pkg, "iota")).Val(&ast.BasicLit{Kind: token.FLOAT, Value: "1e38"}).
-						BinaryOp(token.MUL).BinaryOp(token.ADD)
+						BinaryOp(token.MUL).BinaryOp(token.ADD, src)
 					return 1
 				}, 0, token.NoPos, types.Typ[types.Float32], "first")
 			}
@@ -639,10 +647,13 @@ func TestConstDefsOverflow(t *testing.T) {
 				if !strings.Contains(codeErr.Msg, "cannot convert constant") {
 					t.Fatalf("error = %q, want a constant conversion error", codeErr.Msg)
 				}
+				if codeErr.Pos != src.Pos() || codeErr.End != src.End() {
+					t.Fatalf("error range = %v:%v, want %v:%v", codeErr.Pos, codeErr.End, src.Pos(), src.End())
+				}
 			}()
-			if name == "First" {
+			if defs == nil {
 				pkg.NewConstStart(pkg.Types.Scope(), token.NoPos, types.Typ[types.Float32], "first").
-					Val(&ast.BasicLit{Kind: token.FLOAT, Value: "1e40"}).EndInit(1)
+					Val(&ast.BasicLit{Kind: token.FLOAT, Value: tt.expr}, src).EndInit(1)
 			} else {
 				defs.Next(1, token.NoPos, "second")
 			}
@@ -2761,6 +2772,41 @@ func main() {
 `)
 }
 
+func TestCallCommaOKArgument(t *testing.T) {
+	items := types.NewSlice(types.Universe.Lookup("any").Type())
+	params := types.NewTuple(
+		types.NewParam(token.NoPos, nil, "items", items),
+		types.NewParam(token.NoPos, nil, "ok", types.Typ[types.Bool]),
+	)
+	consume := types.NewFunc(token.NoPos, nil, "consume", types.NewSignatureType(nil, nil, nil, params, nil, false))
+	for _, tt := range []struct {
+		name string
+		push func(*gogen.CodeBuilder)
+	}{
+		{name: "MapIndex", push: func(cb *gogen.CodeBuilder) {
+			m := types.NewMap(types.Typ[types.String], items)
+			cb.Val(types.NewVar(token.NoPos, nil, "m", m)).Val("k").Index(1, 2)
+		}},
+		{name: "TypeAssertion", push: func(cb *gogen.CodeBuilder) {
+			x := types.NewVar(token.NoPos, nil, "x", types.Universe.Lookup("any").Type())
+			cb.Val(x).TypeAssert(items, 2)
+		}},
+		{name: "Receive", push: func(cb *gogen.CodeBuilder) {
+			ch := types.NewChan(types.RecvOnly, items)
+			cb.Val(types.NewVar(token.NoPos, nil, "ch", ch)).UnaryOpEx(token.ARROW, 2)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pkg := newMainPackage()
+			cb := pkg.CB().Val(consume)
+			tt.push(cb)
+			if err := cb.CallWithEx(1, 0, 0); err == nil {
+				t.Fatal("call accepted a comma-ok expression as two arguments")
+			}
+		})
+	}
+}
+
 func TestDelayedLoadUnused(t *testing.T) {
 	pkg := newMainPackage()
 	println := gogen.NewOverloadFunc(token.NoPos, pkg.Types, "println", pkg.Import("fmt").Ref("Println"))
@@ -4378,6 +4424,39 @@ func main() {
 `)
 }
 
+func TestImplicitCastTypeOnlyOperands(t *testing.T) {
+	narrow, wide := types.Typ[types.Int32], types.Typ[types.Int64]
+	cast := func(_ *gogen.Package, v, target types.Type, _ *gogen.Element) bool {
+		return v == narrow && target == wide
+	}
+	pair := func(typ types.Type) *types.Tuple {
+		return types.NewTuple(types.NewVar(token.NoPos, nil, "", typ), types.NewVar(token.NoPos, nil, "", typ))
+	}
+	multi := types.NewFunc(token.NoPos, nil, "multi", types.NewSignatureType(nil, nil, nil, nil, pair(narrow), false))
+	codeErrorTestEx(t, newMainPackage(cast), "./foo.gop:2:2: cannot use int32 value as type int64 in return argument",
+		func(pkg *gogen.Package) {
+			pkg.NewFunc(nil, "f", nil, pair(wide), false).BodyStart(pkg).
+				Val(multi).Call(0).Return(1, source("return multi()", 2, 2))
+		})
+	codeErrorTestEx(t, newMainPackage(cast), "-: cannot use int32 value as type int64 in assignment",
+		func(pkg *gogen.Package) {
+			pkg.NewFunc(nil, "f", nil, nil, false).BodyStart(pkg).
+				NewVarStart(wide, "a", "b").Val(multi).Call(0).EndInit(1)
+		})
+	codeErrorTestEx(t, newMainPackage(cast), "./foo.gop:3:2: cannot use int32 value as type int64 in assignment",
+		func(pkg *gogen.Package) {
+			pkg.NewFunc(nil, "f", nil, nil, false).BodyStart(pkg).
+				NewVar(wide, "a", "b").VarRef("a").VarRef("b").
+				Val(multi).Call(0).AssignWith(2, 1, source("a, b = multi()", 3, 2))
+		})
+	codeErrorTestEx(t, newMainPackage(cast), "./foo.gop:3:6: cannot assign type int32 to k (type int64) in range",
+		func(pkg *gogen.Package) {
+			pkg.NewFunc(nil, "f", nil, nil, false).BodyStart(pkg).
+				NewVar(wide, "k").NewVar(types.NewChan(types.SendRecv, narrow), "ch").
+				ForRange().VarRef("k", source("k", 3, 6)).VarVal("ch").RangeAssignThen(token.NoPos)
+		})
+}
+
 func TestBinaryOpCmpNil(t *testing.T) {
 	pkg := newMainPackage()
 	typ := types.NewSlice(gogen.TyEmptyInterface)
@@ -5232,6 +5311,32 @@ func add(x int, __xgo_optional_y int) int {
 }
 func main() {
 	add(1, 2)
+}
+`)
+}
+
+func TestOptionalParamCallWithMultipleValues(t *testing.T) {
+	pkg := newMainPackage()
+	intType := types.Typ[types.Int]
+	first := newParam(pkg, token.NoPos, "first", intType)
+	second := pkg.NewParam(token.NoPos, "second", intType, true)
+	pairResults := types.NewTuple(newParam(pkg, token.NoPos, "", intType), newParam(pkg, token.NoPos, "", intType))
+	pair := pkg.NewFunc(nil, "pair", nil, pairResults, false)
+	pair.BodyStart(pkg).Val(1).Val(2).Return(2).End()
+	consume := pkg.NewFunc(nil, "consume", types.NewTuple(first, second), nil, false)
+	consume.BodyStart(pkg).End()
+	pkg.NewFunc(nil, "main", nil, nil, false).BodyStart(pkg).
+		Val(consume.Func).Val(pair.Func).Call(0).Call(1).EndStmt().End()
+
+	domTest(t, pkg, `package main
+
+func pair() (int, int) {
+	return 1, 2
+}
+func consume(first int, __xgo_optional_second int) {
+}
+func main() {
+	consume(pair())
 }
 `)
 }

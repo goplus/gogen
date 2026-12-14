@@ -374,8 +374,10 @@ var (
 func chgObject(pkg *Package, v types.Object, old *internal.Elem) *internal.Elem {
 	ret := toObject(pkg, v, old.Src)
 	if denoted := getDenoted(old.Val); denoted != nil {
-		// A builtin evaluator belongs to the original callee.
-		if _, builtin := denoted.Data.(*builtinFn); !builtin {
+		switch denoted.Data.(type) {
+		case *builtinFn, *types.Builtin:
+			// Builtin metadata belongs to the original object.
+		default:
 			setDenoted(ret.Val, denoted)
 		}
 	}
@@ -415,6 +417,10 @@ func toObjectExpr(pkg *Package, v types.Object) target.Expr {
 		id := ident(name)
 		if fold := builtinEvaluator(v); fold != nil {
 			id.Obj = &target.Object{Name: name, Data: fold}
+		} else if _, ok := v.(*types.Func); ok && pkg.builtin.TryRef(name) == v {
+			if builtin, ok := types.Universe.Lookup(name).(*types.Builtin); ok {
+				id.Obj = &target.Object{Name: name, Data: builtin}
+			}
 		}
 		return id
 	}
@@ -718,7 +724,7 @@ retry:
 			if (flags & instrFlagXGoxFunc) == 0 {
 				rt, err := InferFunc(pkg, fn, t, nil, args, flags)
 				if err != nil {
-					return nil, pkg.cb.newCodeError(getSrcPos(fn.Src), getSrcEnd(fn.Src), err.Error())
+					return nil, inferCallError(pkg, fn.Src, err)
 				}
 				sig = rt.(*types.Signature)
 				if debugMatch {
@@ -878,7 +884,8 @@ retry:
 		// For variadic functions, don't include the variadic parameter in the count
 		nreq--
 	}
-	if len(args) < nreq {
+	// A sole multi-valued call must remain the only argument.
+	if len(args) < nreq && soleCallResults(args, flags) == nil {
 		n := len(args)
 		allOptional := true
 		for i := n; i < nreq; i++ {
@@ -1232,6 +1239,17 @@ func isPointer(typ types.Type) bool {
 	return ok
 }
 
+// unparen returns the expression with any enclosing parentheses removed.
+func unparen(x target.Expr) target.Expr {
+	for {
+		p, ok := x.(*target.ParenExpr)
+		if !ok {
+			return x
+		}
+		x = p.X
+	}
+}
+
 func checkParenExpr(x target.Expr) target.Expr {
 	return util.CheckParenExpr(x)
 }
@@ -1300,12 +1318,44 @@ func untypeBig(pkg *Package, cval constant.Value, tyRet types.Type) (*internal.E
 }
 
 func toRetType(t *types.Tuple) types.Type {
-	if t == nil {
+	switch t.Len() {
+	case 0:
 		return nil
-	} else if t.Len() == 1 {
+	case 1:
 		return t.At(0).Type()
+	default:
+		return t
 	}
-	return t
+}
+
+// soleCallResults returns the tuple of a multi-valued call used as the only argument.
+func soleCallResults(args []*internal.Elem, flags InstrFlags) *types.Tuple {
+	if len(args) != 1 || flags&InstrFlagEllipsis != 0 {
+		return nil
+	}
+	results, ok := args[0].Type.(*types.Tuple)
+	if !ok {
+		return nil
+	}
+	// Comma-ok expressions also have tuple types, but only calls expand into arguments.
+	if _, ok := unparen(args[0].Val).(*target.CallExpr); !ok {
+		return nil
+	}
+	return results
+}
+
+// expandCallArgs returns type-only operands for a sole multi-valued argument.
+func expandCallArgs(args []*internal.Elem, flags InstrFlags) []*internal.Elem {
+	results := soleCallResults(args, flags)
+	if results == nil {
+		return nil
+	}
+	src := args[0].Src
+	expanded := make([]*internal.Elem, results.Len())
+	for i := range expanded {
+		expanded[i] = &internal.Elem{Type: results.At(i).Type(), Src: src}
+	}
+	return expanded
 }
 
 func matchFuncType(
@@ -1316,15 +1366,9 @@ func matchFuncType(
 			return pkg.cb.newCodeErrorf(pos, end, "assignment mismatch: 2 variables but %v returns %v values", caller, n)
 		}
 	}
-	var t *types.Tuple
-	n := len(args)
-	if len(args) == 1 && checkTuple(&t, args[0].Type) { // TODO(xsw): tuple type
-		n = t.Len()
-		args = make([]*internal.Elem, n)
-		for i := 0; i < n; i++ {
-			args[i] = &internal.Elem{Type: t.At(i).Type()}
-		}
-	} else if (flags&instrFlagApproxType) != 0 && n > 0 {
+	if expanded := expandCallArgs(args, flags); expanded != nil {
+		args = expanded
+	} else if (flags&instrFlagApproxType) != 0 && len(args) > 0 {
 		if typ, ok := args[0].Type.(*types.Named); ok {
 			switch t := pkg.cb.getUnderlying(typ).(type) {
 			case *types.Slice, *types.Map, *types.Chan:
@@ -1332,6 +1376,7 @@ func matchFuncType(
 			}
 		}
 	}
+	n := len(args)
 	var at any
 	if fn == nil {
 		at = "closure argument" // fn = nil means it is a closure
@@ -1393,17 +1438,44 @@ func matchFuncArgs(
 	return nil
 }
 
-func matchArgType(pkg *Package, arg *internal.Elem, texp types.Type, at any) error {
-	if t, ok := arg.Type.(*TypeType); ok && isReflectType(texp) {
-		arg.Val = buildTypeForCallExpr(pkg, t.typ)
-		arg.Type = texp
+// checkCallArg rejects argument forms that cannot supply a single value.
+func checkCallArg(pkg *Package, arg *internal.Elem) error {
+	switch t := arg.Type.(type) {
+	case nil:
+		return noValueError(pkg, arg)
+	case *types.Tuple:
+		return pkg.cb.newCodeErrorf(getSrcPos(arg.Src), getSrcEnd(arg.Src),
+			"multiple values of type %v in single-value argument", t)
+	case *TyInstruction, *TemplateSignature:
+		return pkg.cb.newCodeErrorf(getSrcPos(arg.Src), getSrcEnd(arg.Src),
+			"use of %v outside a function call", exprString(arg.Val))
+	}
+	return nil
+}
+
+// matchArgType checks and matches one argument to its target type.
+func matchArgType(pkg *Package, arg *internal.Elem, param types.Type, at any) error {
+	if err := checkCallArg(pkg, arg); err != nil {
+		return err
+	}
+	if typ, ok := arg.Type.(*TypeType); ok {
+		if !isReflectType(param) {
+			return pkg.cb.newCodeErrorf(getSrcPos(arg.Src), getSrcEnd(arg.Src), "type %v is not an expression", typ.typ)
+		}
+		arg.Val = buildTypeForCallExpr(pkg, typ.typ)
+		arg.Type = param
 		return nil
 	}
-	return matchType(pkg, arg, texp, at)
+	err := matchType(pkg, arg, param, at)
+	if e, ok := err.(*MatchError); ok && arg.Src != nil {
+		// Expanded arguments still have the original call as their source.
+		e.fstmt = false
+	}
+	return err
 }
 
 func isReflectType(t types.Type) bool {
-	if named, ok := t.(*types.Named); ok {
+	if named, ok := types.Unalias(t).(*types.Named); ok {
 		obj := named.Obj()
 		return obj.Name() == "Type" && obj.Pkg() != nil && obj.Pkg().Path() == "reflect"
 	}
@@ -1461,10 +1533,22 @@ func checkFuncResults(pkg *Package, rets []*internal.Elem, results *types.Tuple,
 		pos, end, "too %s arguments to return\n\thave (%v)\n\twant %v", fewOrMany, getTypes(rets), results)
 }
 
+// getFunExpr returns the callee text and source range for a call diagnostic.
+func getFunExpr(fn *internal.Elem) (caller string, pos, end token.Pos) {
+	if fn == nil {
+		return "the closure call", token.NoPos, token.NoPos
+	}
+	return exprString(fn.Val), getSrcPos(fn.Src), getSrcEnd(fn.Src)
+}
+
 func getTypes(rets []*internal.Elem) string {
 	typs := make([]string, len(rets))
 	for i, ret := range rets {
-		typs[i] = ret.Type.String()
+		if ret.Type == nil {
+			typs[i] = "no value"
+		} else {
+			typs[i] = ret.Type.String()
+		}
 	}
 	return strings.Join(typs, ", ")
 }
@@ -1555,6 +1639,20 @@ func (p *MatchError) Error() string {
 	return p.Message(pos.String() + ": ")
 }
 
+// newMatchError reports a type mismatch at an argument or assignment.
+func newMatchError(pkg *Package, arg *internal.Elem, param types.Type, at any) *MatchError {
+	return &MatchError{
+		Src: arg.Src, Arg: arg.Type, Param: param, At: at, fstmt: arg.Val == nil,
+		Fset: pkg.cb.fset, intr: pkg.cb.interp,
+	}
+}
+
+// noValueError reports an expression that cannot supply a value.
+func noValueError(pkg *Package, arg *internal.Elem) error {
+	src, pos, end := pkg.cb.loadExpr(arg.Src)
+	return pkg.cb.newCodeErrorf(pos, end, "%v (no value) used as value", src)
+}
+
 // TODO(xsw): matchType vs. AssignableConv
 func matchType(pkg *Package, arg *internal.Elem, param types.Type, at any) error {
 	if debugMatch {
@@ -1565,8 +1663,16 @@ func matchType(pkg *Package, arg *internal.Elem, param types.Type, at any) error
 		log.Printf("==> MatchType %v%s, %v\n", arg.Type, cval, param)
 	}
 	if arg.Type == nil {
-		src, pos, end := pkg.cb.loadExpr(arg.Src)
-		return pkg.cb.newCodeError(pos, end, fmt.Sprintf("%v (no value) used as value", src))
+		return noValueError(pkg, arg)
+	}
+	if arg.Val == nil {
+		// Type-only operands must be directly assignable.
+		pkg.cb.ensureLoaded(arg.Type)
+		pkg.cb.ensureLoaded(param)
+		if types.AssignableTo(arg.Type, param) {
+			return nil
+		}
+		return newMatchError(pkg, arg, param, at)
 	}
 	// check untyped big int/rat/flt => interface
 	switch arg.Type {
@@ -1587,19 +1693,18 @@ func matchType(pkg *Package, arg *internal.Elem, param types.Type, at any) error
 			goto retry
 		}
 	}
-	// check generic type instance
 	if psig, ok := param.(*types.Signature); ok {
-		switch tsig := arg.Type.(type) {
+		var fn *inferFuncType
+		switch t := arg.Type.(type) {
 		case *inferFuncType:
-			if err := instanceInferFunc(pkg, arg, tsig, psig); err == nil {
-				return nil
-			}
+			fn = t
 		case *types.Signature:
-			if tsig.TypeParams() != nil {
-				if err := instanceFunc(pkg, arg, tsig, psig); err == nil {
-					return nil
-				}
+			if t.TypeParams() != nil {
+				fn = newInferFuncType(pkg, arg, t, nil, arg.Src)
 			}
+		}
+		if fn != nil && fn.instanceFunc(arg, psig) {
+			return nil
 		}
 	}
 	switch t := param.(type) {
@@ -1626,10 +1731,7 @@ func matchType(pkg *Package, arg *internal.Elem, param types.Type, at any) error
 	if AssignableConv(pkg, arg.Type, param, arg) {
 		return nil
 	}
-	return &MatchError{
-		Src: arg.Src, Arg: arg.Type, Param: param, At: at, fstmt: arg.Val == nil,
-		Fset: pkg.cb.fset, intr: pkg.cb.interp,
-	}
+	return newMatchError(pkg, arg, param, at)
 }
 
 // -----------------------------------------------------------------------------

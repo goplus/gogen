@@ -774,68 +774,25 @@ func (p *CodeBuilder) instantiate(nidx int, args []*internal.Elem, src ...ast.No
 	return p
 }
 
-func instanceInferFunc(pkg *Package, arg *internal.Elem, tsig *inferFuncType, sig *types.Signature) error {
-	args := paramsToArgs(sig)
-	targs, _, err := inferFunc(tsig.pkg, tsig.fn, tsig.typ, tsig.targs, args, 0)
-	if err != nil {
-		return err
-	}
-	arg.Type = sig
-	index := make([]ast.Expr, len(targs))
-	for i, a := range targs {
-		index[i] = toType(pkg, a)
-	}
-	var x ast.Expr
-	switch v := arg.Val.(type) {
-	case *ast.IndexExpr:
-		x = v.X
-	case *ast.IndexListExpr:
-		x = v.X
-	}
-	arg.Val = &ast.IndexListExpr{
-		Indices: index,
-		X:       x,
-	}
-	return nil
-}
-
-func instanceFunc(pkg *Package, arg *internal.Elem, tsig *types.Signature, sig *types.Signature) error {
-	args := paramsToArgs(sig)
-	targs, _, err := inferFunc(pkg, &internal.Elem{Val: arg.Val}, tsig, nil, args, 0)
-	if err != nil {
-		return err
-	}
-	arg.Type = sig
+// instanceExpr applies the inferred type arguments to the original function.
+func (p *inferFuncType) instanceExpr(targs []types.Type) ast.Expr {
 	if len(targs) == 1 {
-		arg.Val = &ast.IndexExpr{
-			Index: toType(pkg, targs[0]),
-			X:     arg.Val,
-		}
-	} else {
-		index := make([]ast.Expr, len(targs))
-		for i, a := range targs {
-			index[i] = toType(pkg, a)
-		}
-		arg.Val = &ast.IndexListExpr{
-			Indices: index,
-			X:       arg.Val,
-		}
+		return &ast.IndexExpr{X: p.fn.Val, Index: toType(p.pkg, targs[0])}
 	}
-	return nil
+	indices := make([]ast.Expr, len(targs))
+	for i, a := range targs {
+		indices[i] = toType(p.pkg, a)
+	}
+	return &ast.IndexListExpr{X: p.fn.Val, Indices: indices}
 }
 
 func exprString(x ast.Expr) string {
 	return types.ExprString(x)
 }
 
-func getFunExpr(fn *internal.Elem) (caller string, pos, end token.Pos) {
-	if fn == nil {
-		return "the closure call", token.NoPos, token.NoPos
-	}
-	caller = types.ExprString(fn.Val)
-	pos = getSrcPos(fn.Src)
-	end = getSrcEnd(fn.Src)
-	return
+// inferenceExpr returns the Go expression used in inference diagnostics.
+func inferenceExpr(x ast.Expr) ast.Expr {
+	return x
 }
 
 func getCaller(expr *internal.Elem) string {

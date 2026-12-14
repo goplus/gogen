@@ -117,20 +117,21 @@ func (p *CodeBuilder) instantiate(nidx int, args []*internal.Elem, src ...ast.No
 	panic("todo instantiate")
 }
 
-func instanceInferFunc(pkg *Package, arg *internal.Elem, tsig *inferFuncType, sig *types.Signature) error {
-	panic("todo instanceInferFunc")
-}
-
-func instanceFunc(pkg *Package, arg *internal.Elem, tsig *types.Signature, sig *types.Signature) error {
-	panic("todo instanceFunc")
+// instanceExpr keeps the original function because JavaScript has no type arguments.
+func (p *inferFuncType) instanceExpr(_ []types.Type) js.Expr {
+	return p.fn.Val
 }
 
 func exprString(x js.Expr) string {
 	return astutil.ExprString(x)
 }
 
-func getFunExpr(fn *internal.Elem) (caller string, pos, end token.Pos) {
-	panic("todo getFunExpr")
+// inferenceExpr supplies the JavaScript expression text to go/types diagnostics.
+func inferenceExpr(x js.Expr) ast.Expr {
+	if x == nil {
+		return nil
+	}
+	return &ast.Ident{NamePos: x.Pos(), Name: exprString(x)}
 }
 
 func getCaller(expr *internal.Elem) string {

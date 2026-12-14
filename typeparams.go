@@ -23,7 +23,6 @@ import (
 
 	"github.com/goplus/gogen/internal"
 	"github.com/goplus/gogen/internal/typeparams"
-	"github.com/goplus/gogen/target"
 )
 
 // ----------------------------------------------------------------------------
@@ -59,8 +58,42 @@ func (p *inferFuncType) String() string {
 	return fmt.Sprintf("inferFuncType{typ: %v, targs: %v}", p.typ, p.targs)
 }
 
+// infer instantiates a generic function, optionally using a target signature.
+func (p *inferFuncType) infer(target *types.Signature) ([]types.Type, types.Type, error) {
+	tp := p.typ.TypeParams()
+	tparams := make([]*types.TypeParam, tp.Len())
+	for i := range tparams {
+		tparams[i] = tp.At(i)
+	}
+	var params *types.Tuple
+	var args []*operand
+	if target != nil {
+		// Match the entire function type, including results and variadic parameters.
+		sig := types.NewSignatureType(nil, nil, nil, p.typ.Params(), p.typ.Results(), p.typ.Variadic())
+		params = types.NewTuple(types.NewParam(token.NoPos, nil, "", sig))
+		args = []*operand{{mode: value, expr: inferenceExpr(p.fn.Val), typ: target}}
+	}
+	targs, _, err := infer(p.pkg, p.fn.Val, tparams, p.targs, params, args)
+	if err != nil {
+		return nil, nil, err
+	}
+	typ, err := types.Instantiate(p.pkg.cb.ctxt, p.typ, targs, true)
+	return targs, typ, err
+}
+
+// instanceFunc instantiates a generic function against its target signature.
+func (p *inferFuncType) instanceFunc(arg *internal.Elem, sig *types.Signature) bool {
+	targs, typ, err := p.infer(sig)
+	if err != nil || !types.Identical(typ, sig) {
+		return false
+	}
+	arg.Val = p.instanceExpr(targs)
+	arg.Type = typ
+	return true
+}
+
 func (p *inferFuncType) Instance() *types.Signature {
-	tyRet, err := inferFuncTargs(p.pkg, p.fn, p.typ, p.targs)
+	_, tyRet, err := p.infer(nil)
 	if err != nil {
 		pos := getSrcPos(p.src)
 		end := getSrcEnd(p.src)
@@ -70,11 +103,9 @@ func (p *inferFuncType) Instance() *types.Signature {
 }
 
 func (p *inferFuncType) InstanceWithArgs(args []*internal.Elem, flags InstrFlags) *types.Signature {
-	tyRet, err := InferFunc(p.pkg, p.fn, p.typ, p.targs, args, flags)
+	tyRet, err := InferFunc(p.pkg, &Element{Val: p.fn.Val, Src: p.src}, p.typ, p.targs, args, flags)
 	if err != nil {
-		pos := getSrcPos(p.src)
-		end := getSrcEnd(p.src)
-		p.pkg.cb.panicCodeErrorf(pos, end, "%v", err)
+		panic(inferCallError(p.pkg, p.src, err))
 	}
 	return tyRet.(*types.Signature)
 }
@@ -176,7 +207,7 @@ type builtinId int
 
 type operand struct {
 	mode operandMode
-	expr target.Expr
+	expr ast.Expr
 	typ  types.Type
 	val  constant.Value
 	id   builtinId
@@ -201,24 +232,18 @@ func getParamsTypes(tuple *types.Tuple, variadic bool) string {
 	return strings.Join(typs, ", ")
 }
 
+// inferCallError preserves argument errors that already carry a source range.
+func inferCallError(pkg *Package, src ast.Node, err error) error {
+	if _, ok := err.(*CodeError); ok {
+		return err
+	}
+	return pkg.cb.newCodeError(getSrcPos(src), getSrcEnd(src), err.Error())
+}
+
 // InferFunc attempts to infer and instantiates the generic function instantiation with given func and args.
 func InferFunc(pkg *Package, fn *Element, sig *types.Signature, targs []types.Type, args []*Element, flags InstrFlags) (types.Type, error) {
 	_, typ, err := inferFunc(pkg, fn, sig, targs, args, flags)
 	return typ, err
-}
-
-func inferFuncTargs(pkg *Package, fn *internal.Elem, sig *types.Signature, targs []types.Type) (types.Type, error) {
-	tp := sig.TypeParams()
-	n := tp.Len()
-	tparams := make([]*types.TypeParam, n)
-	for i := 0; i < n; i++ {
-		tparams[i] = tp.At(i)
-	}
-	targs, err := infer(pkg, fn.Val, tparams, targs, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	return types.Instantiate(pkg.cb.ctxt, sig, targs, true)
 }
 
 func toFieldListX(pkg *Package, t *types.TypeParamList) *ast.FieldList {
@@ -344,37 +369,28 @@ func (p *Package) Instantiate(orig types.Type, targs []types.Type, src ...ast.No
 	return ret
 }
 
-func paramsToArgs(sig *types.Signature) []*internal.Elem {
-	n := sig.Params().Len()
-	args := make([]*internal.Elem, n)
-	for i := 0; i < n; i++ {
-		p := sig.Params().At(i)
-		args[i] = &internal.Elem{
-			Val:  ident(p.Name()),
-			Type: p.Type(),
-		}
-	}
-	return args
-}
-
 func inferFunc(pkg *Package, fn *internal.Elem, sig *types.Signature, targs []types.Type, args []*Element, flags InstrFlags) ([]types.Type, types.Type, error) {
-	args, err := checkInferArgs(pkg, fn, sig, args, flags)
+	var tupleArg *Element
+	if expanded := expandCallArgs(args, flags); expanded != nil {
+		tupleArg, args = args[0], expanded
+	}
+	params, err := inferCallParams(pkg, fn, sig, args, flags)
 	if err != nil {
 		return nil, nil, err
 	}
+	params, args = inferValueArgs(params, args)
 	tp := sig.TypeParams()
 	n := tp.Len()
 	tparams := make([]*types.TypeParam, n)
 	for i := 0; i < n; i++ {
 		tparams[i] = tp.At(i)
 	}
-	params := sig.Params()
-	// Handle implicit cast with single type param but multiple args:
-	// Keep only the first param/arg that depends on the type param and has a typed value.
-	if pkg.implicitCast != nil && len(tparams) == 1 && len(args) > 1 {
+	// Only separate arguments can be implicitly cast after inference.
+	// When several typed arguments depend on one type parameter, infer from the first.
+	if tupleArg == nil && pkg.implicitCast != nil && len(tparams) == 1 && len(args) > 1 {
 		var index []int
-		for i := 0; i < sig.Params().Len(); i++ {
-			if typeparams.IsParameterized(tparams, sig.Params().At(i).Type()) && !isUntyped(pkg, args[i].Type) {
+		for i := 0; i < params.Len(); i++ {
+			if typeparams.IsParameterized(tparams, params.At(i).Type()) && !isUntyped(pkg, args[i].Type) {
 				index = append(index, i)
 			}
 		}
@@ -383,15 +399,23 @@ func inferFunc(pkg *Package, fn *internal.Elem, sig *types.Signature, targs []ty
 			args = []*Element{args[index[0]]}
 		}
 	}
+	var tupleExpr ast.Expr
+	if tupleArg != nil {
+		tupleExpr = inferenceExpr(tupleArg.Val)
+	}
 	xlist := make([]*operand, len(args))
 	for i, arg := range args {
-		xlist[i] = &operand{
-			mode: value,
-			expr: arg.Val,
-			typ:  arg.Type,
-			val:  arg.CVal,
+		expr := tupleExpr
+		if tupleArg == nil {
+			expr = inferenceExpr(arg.Val)
 		}
 		tt := arg.Type
+		xlist[i] = &operand{
+			mode: value,
+			expr: expr,
+			typ:  tt,
+			val:  arg.CVal,
+		}
 	retry:
 		switch t := tt.(type) {
 		case *types.Slice:
@@ -412,52 +436,81 @@ func inferFunc(pkg *Package, fn *internal.Elem, sig *types.Signature, targs []ty
 			}
 		}
 	}
-	targs, err = infer(pkg, fn.Val, tparams, targs, params, xlist)
-	if err != nil {
-		return nil, nil, err
+	inferred, argErr, err := infer(pkg, fn.Val, tparams, targs, params, xlist)
+	var typ types.Type
+	if err == nil {
+		typ, err = types.Instantiate(pkg.cb.ctxt, sig, inferred[:n], true)
 	}
-	typ, err := types.Instantiate(pkg.cb.ctxt, sig, targs[:n], true)
-	return targs, typ, err
+	if err != nil && tupleArg != nil {
+		src := fn.Src
+		if argErr && getSrcPos(tupleArg.Src).IsValid() {
+			src = tupleArg.Src
+		}
+		err = inferCallError(pkg, src, err)
+	}
+	return inferred, typ, err
 }
 
-func checkInferArgs(pkg *Package, fn *internal.Elem, sig *types.Signature, args []*internal.Elem, flags InstrFlags) ([]*internal.Elem, error) {
-	nargs := len(args)
-	nreq := sig.Params().Len()
-	if sig.Variadic() {
-		if nargs < nreq-1 {
-			caller := exprString(fn.Val)
-			return nil, fmt.Errorf(
-				"not enough arguments in call to %s\n\thave (%v)\n\twant (%v)", caller, getTypes(args), getParamsTypes(sig.Params(), true))
-		}
-		if flags&InstrFlagEllipsis != 0 {
-			return args, nil
-		}
-		var typ types.Type
-		if nargs < nreq {
-			typ = sig.Params().At(nreq - 1).Type()
-			elem := typ.(*types.Slice).Elem()
-			if t, ok := elem.(*types.TypeParam); ok {
-				return nil, fmt.Errorf("cannot infer %v (%v)", elem, pkg.cb.fset.Position(t.Obj().Pos()))
+// inferValueArgs omits type expressions from inference. The instantiated signature
+// determines whether each such expression can supply a reflect.Type value.
+func inferValueArgs(params *types.Tuple, args []*Element) (*types.Tuple, []*Element) {
+	for _, arg := range args {
+		if _, ok := arg.Type.(*TypeType); ok {
+			vars := make([]*types.Var, 0, len(args)-1)
+			values := make([]*Element, 0, len(args)-1)
+			for i, value := range args {
+				if _, ok := value.Type.(*TypeType); !ok {
+					vars = append(vars, params.At(i))
+					values = append(values, value)
+				}
 			}
-		} else {
-			typ = types.NewSlice(types.Default(args[nreq-1].Type))
+			return types.NewTuple(vars...), values
 		}
-		res := make([]*internal.Elem, nreq)
-		for i := 0; i < nreq-1; i++ {
-			res[i] = args[i]
-		}
-		res[nreq-1] = &internal.Elem{Type: typ}
-		return res, nil
-	} else if nreq != nargs {
+	}
+	return params, args
+}
+
+// inferCallParams matches one parameter to each inference operand.
+func inferCallParams(pkg *Package, fn *internal.Elem, sig *types.Signature, args []*internal.Elem, flags InstrFlags) (*types.Tuple, error) {
+	params := sig.Params()
+	nargs, required := len(args), params.Len()
+	ellipsis := flags&InstrFlagEllipsis != 0
+	if ellipsis && !sig.Variadic() {
+		return nil, fmt.Errorf("cannot use ... in call to non-variadic %s", exprString(fn.Val))
+	}
+	variadic := sig.Variadic() && !ellipsis
+	if variadic {
+		required--
+	}
+	if nargs < required || !variadic && nargs > required {
 		fewOrMany := "not enough"
-		if nargs > nreq {
+		if nargs > required {
 			fewOrMany = "too many"
 		}
-		caller := exprString(fn.Val)
 		return nil, fmt.Errorf(
-			"%s arguments in call to %s\n\thave (%v)\n\twant (%v)", fewOrMany, caller, getTypes(args), getParamsTypes(sig.Params(), false))
+			"%s arguments in call to %s\n\thave (%v)\n\twant (%v)",
+			fewOrMany, exprString(fn.Val), getTypes(args), getParamsTypes(params, sig.Variadic()))
 	}
-	return args, nil
+	for _, arg := range args {
+		if err := checkCallArg(pkg, arg); err != nil {
+			return nil, err
+		}
+	}
+	if !variadic {
+		return params, nil
+	}
+
+	last := params.At(required)
+	elem := last.Type().(*types.Slice).Elem()
+	variadicParam := types.NewParam(last.Pos(), last.Pkg(), last.Name(), elem)
+	vars := make([]*types.Var, nargs)
+	for i := range required {
+		vars[i] = params.At(i)
+	}
+	for i := required; i < nargs; i++ {
+		vars[i] = variadicParam
+	}
+	return types.NewTuple(vars...), nil
 }
 
 // ----------------------------------------------------------------------------

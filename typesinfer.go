@@ -51,17 +51,19 @@ type error_ struct {
 //go:linkname checker_infer go/types.(*Checker).infer
 func checker_infer(check *types.Checker, posn positioner, tparams []*types.TypeParam, targs []types.Type, params *types.Tuple, args []*operand, reverse bool, err *error_) (inferred []types.Type)
 
-func checkerInfer(check *types.Checker, conf *types.Config, fset *token.FileSet, posn positioner, tparams []*types.TypeParam, targs []types.Type, params *types.Tuple, args []*operand) (result []types.Type) {
+func checkerInfer(check *types.Checker, conf *types.Config, fset *token.FileSet, posn positioner, tparams []*types.TypeParam, targs []types.Type, params *types.Tuple, args []*operand) (result []types.Type, argErr bool) {
 	const CannotInferTypeArgs = 138
 	err := &error_{check: check, code: CannotInferTypeArgs}
 	result = checker_infer(check, posn, tparams, targs, params, args, true, err)
 	for _, d := range err.desc {
 		conf.Error(types.Error{Fset: fset, Pos: d.posn.Pos(), Msg: d.msg})
+		// Compare positioners because generated expressions can share NoPos.
+		argErr = d.posn != posn
 	}
 	return
 }
 
-func infer(pkg *Package, posn positioner, tparams []*types.TypeParam, targs []types.Type, params *types.Tuple, args []*operand) (result []types.Type, err error) {
+func infer(pkg *Package, posn positioner, tparams []*types.TypeParam, targs []types.Type, params *types.Tuple, args []*operand) (result []types.Type, argErr bool, err error) {
 	conf := &types.Config{
 		Error: func(e error) {
 			err = e
@@ -71,6 +73,6 @@ func infer(pkg *Package, posn positioner, tparams []*types.TypeParam, targs []ty
 		},
 	}
 	checker := types.NewChecker(conf, pkg.Fset, pkg.Types, nil)
-	result = checkerInfer(checker, conf, pkg.Fset, posn, tparams, targs, params, args)
+	result, argErr = checkerInfer(checker, conf, pkg.Fset, posn, tparams, targs, params, args)
 	return
 }

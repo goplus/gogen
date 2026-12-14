@@ -23,6 +23,7 @@ import (
 	"log"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/goplus/gogen"
@@ -964,6 +965,352 @@ func Test[T1 any, T2 any]() {
 		})
 }
 
+func TestGenericCallMultipleValues(t *testing.T) {
+	const src = `package fixture
+
+type Item struct{ Value int }
+
+func Pair() (int, int) { return 1, 2 }
+func NamedPair() (struct{ Value int }, Item) { return Item{}, Item{} }
+func First[T any](a, b T) T { return a }
+func FirstVariadic[T any](values ...T) T { return values[0] }
+func Tail[T, U any](first T, rest ...U) U { return rest[0] }
+
+var WantInt = First(Pair())
+var WantNamed = FirstVariadic(NamedPair())
+`
+	gt := newGoxTest()
+	if _, err := gt.LoadGoPackage("fixture", "fixture.go", src); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name    string
+		callee  string
+		arg     string
+		want    string
+		partial bool
+	}{
+		{name: "Fixed", callee: "First", arg: "Pair", want: "WantInt"},
+		{name: "Variadic", callee: "FirstVariadic", arg: "Pair", want: "WantInt"},
+		{name: "VariadicNamedTail", callee: "FirstVariadic", arg: "NamedPair", want: "WantNamed"},
+		{name: "PartiallyInstantiated", callee: "Tail", arg: "Pair", want: "WantInt", partial: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pkg := gt.NewPackage("", "main")
+			fixture := pkg.Import("fixture")
+			cb := pkg.CB().Val(fixture.Ref(tt.callee))
+			callee := "fixture." + tt.callee
+			if tt.partial {
+				cb.Typ(types.Typ[types.Int]).Index(1, 0)
+				callee += "[int]"
+			}
+			arg := "fixture." + tt.arg + "()"
+			cb.Val(fixture.Ref(tt.arg)).Call(0)
+			if err := cb.CallWithEx(1, 0, 0); err != nil {
+				t.Fatal(err)
+			}
+			result := cb.Get(-1)
+			wantType := fixture.Ref(tt.want).Type()
+			if !types.Identical(result.Type, wantType) {
+				t.Fatalf("result type = %v, want %v", result.Type, wantType)
+			}
+			wantCall := callee + "(" + arg + ")"
+			if call := types.ExprString(result.Val); call != wantCall {
+				t.Fatalf("call = %s, want %s", call, wantCall)
+			}
+		})
+	}
+}
+
+func TestGenericCallVariadicInference(t *testing.T) {
+	const src = `package fixture
+
+func Collect[T any](values ...T) T { return values[0] }
+func Head[T any](first T, rest ...T) T { return first }
+
+var WantRune = Collect(1, 'a')
+var WantInt = Head(1)
+`
+	gt := newGoxTest()
+	if _, err := gt.LoadGoPackage("fixture", "fixture.go", src); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, callee string
+		args         []any
+		want         string
+	}{
+		{"MixedConstants", "Collect", []any{1, 'a'}, "WantRune"},
+		{"EmptyTail", "Head", []any{1}, "WantInt"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pkg := gt.NewPackage("", "main")
+			fixture := pkg.Import("fixture")
+			cb := pkg.CB().Val(fixture.Ref(tt.callee))
+			for _, arg := range tt.args {
+				cb.Val(arg)
+			}
+			if err := cb.CallWithEx(len(tt.args), 0, 0); err != nil {
+				t.Fatal(err)
+			}
+			got := cb.Get(-1).Type
+			if want := fixture.Ref(tt.want).Type(); !types.Identical(got, want) {
+				t.Fatalf("result type = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestGenericFunctionArgument(t *testing.T) {
+	const src = `package fixture
+
+type Callback struct{ F func(int) int }
+func Callback_Init(f func(int) int) Callback { return Callback{f} }
+func Use(c Callback) {}
+func UseAny(v any) {}
+func UseVariadic(f func(int, ...int) int) {}
+func Id[T any](x T) T { return x }
+func Head[T any](x T, rest ...T) T { return x }
+func Wrong[T any](x T) string { return "" }
+func WithSlice[T any](x T, rest []T) T { return x }
+`
+	gt := newGoxTest()
+	if _, err := gt.LoadGoPackage("fixture", "fixture.go", src); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, callee, arg, want string
+	}{
+		{"Initializer", "Use", "Id", "fixture.Use(fixture.Callback_Init(fixture.Id[int]))"},
+		{"Variadic", "UseVariadic", "Head", "fixture.UseVariadic(fixture.Head[int])"},
+		{"WrongResult", "Use", "Wrong", ""},
+		{"WrongArity", "Use", "Head", ""},
+		{"NonVariadic", "UseVariadic", "WithSlice", ""},
+		{"NoTargetSignature", "UseAny", "Id", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pkg := gt.NewPackage("", "main")
+			fixture := pkg.Import("fixture")
+			cb := pkg.CB().Val(fixture.Ref(tt.callee)).Val(fixture.Ref(tt.arg))
+			err := cb.CallWithEx(1, 0, 0)
+			if tt.want == "" {
+				if _, ok := err.(*gogen.MatchError); !ok {
+					t.Fatalf("call error = %v, want a type mismatch", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := types.ExprString(cb.Get(-1).Val); got != tt.want {
+				t.Fatalf("call = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGenericCallConstraintErrorRange(t *testing.T) {
+	const src = `package fixture
+
+func Pair() (int, int) { return 1, 2 }
+func UseString[A ~string, B any](a A, b B) {}
+func UseStringOrBool[A ~string | ~bool, B any](a A, b B) {}
+`
+	gt := newGoxTest()
+	if _, err := gt.LoadGoPackage("fixture", "fixture.go", src); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"UseString", "UseStringOrBool"} {
+		t.Run(name, func(t *testing.T) {
+			pkg := gt.NewPackage("", "main")
+			fixture := pkg.Import("fixture")
+			callee := source("fixture."+name+"[int]", 2, 2)
+			arg := source("fixture.Pair()", 2, 34)
+			cb := pkg.CB().Val(fixture.Ref(name)).Typ(types.Typ[types.Int]).Index(1, 0, callee).
+				Val(fixture.Ref("Pair")).CallWith(0, 0, 0, arg)
+			defer func() {
+				err := recover()
+				codeErr, ok := err.(*gogen.CodeError)
+				if !ok || !strings.Contains(codeErr.Msg, "does not satisfy") {
+					t.Fatalf("call error = %v, want a constraint error", err)
+				}
+				if codeErr.Pos != callee.Pos() || codeErr.End != callee.End() {
+					t.Fatalf("error range = %v:%v, want %v:%v", codeErr.Pos, codeErr.End, callee.Pos(), callee.End())
+				}
+			}()
+			cb.CallWith(1, 0, 0, source("fixture."+name+"[int](fixture.Pair())", 2, 2))
+		})
+	}
+}
+
+func TestGenericCallInvalidArgument(t *testing.T) {
+	const src = `package fixture
+
+func Pair() (int, int) { return 1, 2 }
+func Empty() {}
+func Use[T any](values ...T) {}
+func UseFixed[T any](value T) {}
+`
+	gt := newGoxTest()
+	if _, err := gt.LoadGoPackage("fixture", "fixture.go", src); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name  string
+		arg   string
+		count int
+		flags gogen.InstrFlags
+		want  string
+	}{
+		{name: "TupleWithAnotherArgument", arg: "Pair", count: 2, want: "multiple values"},
+		{name: "TupleWithEllipsis", arg: "Pair", count: 1, flags: gogen.InstrFlagEllipsis, want: "multiple values"},
+		{name: "NoValue", arg: "Empty", count: 1, want: "no value"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pkg := gt.NewPackage("", "main")
+			fixture := pkg.Import("fixture")
+			cb := pkg.CB().Val(fixture.Ref("Use"))
+			if tt.count == 2 {
+				cb.Val(1)
+			}
+			arg := source("fixture."+tt.arg+"()", 2, 14)
+			cb.Val(fixture.Ref(tt.arg)).CallWith(0, 0, 0, arg)
+			err := cb.CallWithEx(tt.count, 0, tt.flags, source("fixture.Use", 2, 2))
+			codeErr, ok := err.(*gogen.CodeError)
+			if !ok || !strings.Contains(codeErr.Msg, tt.want) {
+				t.Fatalf("call error = %v, want %q", err, tt.want)
+			}
+			if codeErr.Pos != arg.Pos() || codeErr.End != arg.End() {
+				t.Fatalf("error range = %v:%v, want %v:%v", codeErr.Pos, codeErr.End, arg.Pos(), arg.End())
+			}
+		})
+	}
+	t.Run("EllipsisForFixed", func(t *testing.T) {
+		pkg := gt.NewPackage("", "main")
+		fixture := pkg.Import("fixture")
+		slice := types.NewVar(token.NoPos, nil, "values", types.NewSlice(types.Typ[types.Int]))
+		call := source("fixture.UseFixed", 2, 2)
+		err := pkg.CB().Val(fixture.Ref("UseFixed")).Val(slice).CallWithEx(1, 0, gogen.InstrFlagEllipsis, call)
+		codeErr, ok := err.(*gogen.CodeError)
+		if !ok || !strings.Contains(codeErr.Msg, "cannot use ... in call to non-variadic") {
+			t.Fatalf("call error = %v, want an ellipsis error", err)
+		}
+		if codeErr.Pos != call.Pos() || codeErr.End != call.End() {
+			t.Fatalf("error range = %v:%v, want %v:%v", codeErr.Pos, codeErr.End, call.Pos(), call.End())
+		}
+	})
+}
+
+func TestGenericCallReflectType(t *testing.T) {
+	const src = `package fixture
+
+import "reflect"
+
+func TypesOf[T any](first reflect.Type, value T, rest ...reflect.Type) T { return value }
+`
+	gt := newGoxTest()
+	if _, err := gt.LoadGoPackage("fixture", "fixture.go", src); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name string
+		rest string
+	}{
+		{name: "EmptyTail"},
+		{name: "TypeExpressionInTail", rest: ", reflect.TypeFor[string]()"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pkg := gt.NewPackage("", "main")
+			fn := pkg.Import("fixture").Ref("TypesOf")
+			cb := pkg.CB().Val(fn).Typ(types.Typ[types.Int]).Val(1)
+			n := 2
+			if tt.rest != "" {
+				cb.Typ(types.Typ[types.String])
+				n++
+			}
+			if err := cb.CallWithEx(n, 0, 0); err != nil {
+				t.Fatal(err)
+			}
+			result := cb.Get(-1)
+			if !types.Identical(result.Type, types.Typ[types.Int]) {
+				t.Fatalf("result type = %v, want int", result.Type)
+			}
+			want := "fixture.TypesOf(reflect.TypeFor[int](), 1" + tt.rest + ")"
+			if call := types.ExprString(result.Val); call != want {
+				t.Fatalf("call = %s, want %s", call, want)
+			}
+		})
+	}
+}
+
+func TestGenericCallInferredReflectType(t *testing.T) {
+	const src = `package fixture
+
+import "reflect"
+
+func Both[T any](first, second T) T { return first }
+func Variadic[T any](first T, rest ...T) T { return first }
+func Tail[T any](rest ...T) T { return rest[0] }
+func TypeValue() reflect.Type { return reflect.TypeFor[string]() }
+`
+	gt := newGoxTest()
+	if _, err := gt.LoadGoPackage("fixture", "fixture.go", src); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		callee    string
+		typeFirst bool
+		wantArgs  string
+	}{
+		{"Both", true, "reflect.TypeFor[int](), fixture.TypeValue()"},
+		{"Variadic", false, "fixture.TypeValue(), reflect.TypeFor[int]()"},
+		{"Tail", true, "reflect.TypeFor[int](), fixture.TypeValue()"},
+	} {
+		t.Run(tt.callee, func(t *testing.T) {
+			pkg := gt.NewPackageEx("", "main", &gogen.Config{
+				Fset:            gt.fset,
+				Importer:        gt.imp,
+				CanImplicitCast: func(*gogen.Package, types.Type, types.Type, *gogen.Element) bool { return false },
+			})
+			fixture := pkg.Import("fixture")
+			cb := pkg.CB().Val(fixture.Ref(tt.callee))
+			intType := types.Typ[types.Int]
+			if tt.typeFirst {
+				cb.Typ(intType).Val(fixture.Ref("TypeValue")).Call(0)
+			} else {
+				cb.Val(fixture.Ref("TypeValue")).Call(0).Typ(intType)
+			}
+			if err := cb.CallWithEx(2, 0, 0); err != nil {
+				t.Fatal(err)
+			}
+			result := cb.Get(-1)
+			reflectType := pkg.Import("reflect").Ref("Type").Type()
+			if !types.Identical(result.Type, reflectType) {
+				t.Fatalf("result type = %v, want %v", result.Type, reflectType)
+			}
+			want := "fixture." + tt.callee + "(" + tt.wantArgs + ")"
+			if call := types.ExprString(result.Val); call != want {
+				t.Fatalf("call = %s, want %s", call, want)
+			}
+		})
+	}
+
+	t.Run("NonReflectTarget", func(t *testing.T) {
+		pkg := gt.NewPackage("", "main")
+		arg := source("int", 2, 19)
+		cb := pkg.CB().Val(pkg.Import("fixture").Ref("Both")).Val(1).Typ(types.Typ[types.Int], arg)
+		err := cb.CallWithEx(2, 0, 0, source("fixture.Both", 2, 2))
+		codeErr, ok := err.(*gogen.CodeError)
+		if !ok || codeErr.Msg != "type int is not an expression" {
+			t.Fatalf("call error = %v, want a type expression error", err)
+		}
+		if codeErr.Pos != arg.Pos() || codeErr.End != arg.End() {
+			t.Fatalf("error range = %v:%v, want %v:%v", codeErr.Pos, codeErr.End, arg.Pos(), arg.End())
+		}
+	})
+}
+
 func TestTypeParamsErrCallVariadicArguments1(t *testing.T) {
 	const src = `package foo
 
@@ -1013,9 +1360,13 @@ func Add[T1 any, T2 ~int](v1 T1, v2 ...T2) (sum T2) {
 	pkg := gt.NewPackage("", "main")
 	pkgRef := pkg.Import("foo")
 	fnAdd := pkgRef.Ref("Add")
-
-	// not pass source to foo.Add
-	codeErrorTestEx(t, pkg, `./foo.gop:5:40: cannot infer T2 (-)`,
+	var msg string
+	if isLeastGo(24) {
+		msg = `./foo.gop:5:40: cannot infer T2 (declared at foo.go:3:18)`
+	} else {
+		msg = `./foo.gop:5:40: cannot infer T2 (foo.go:3:18)`
+	}
+	codeErrorTestEx(t, pkg, msg,
 		func(pkg *gogen.Package) {
 			pkg.NewFunc(nil, "main", nil, nil, false).BodyStart(pkg).
 				Val(fnAdd).Val(1).CallWith(1, 0, 0, source("foo.Add(1)", 5, 40)).EndStmt().

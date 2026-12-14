@@ -493,7 +493,12 @@ func (p *ValueDecl) endInit(cb *CodeBuilder, arity int) *ValueDecl {
 	}
 	pkg, typ := cb.pkg, p.typ
 	if typ != nil {
+		numericConst := p.tok == token.CONST && isNumeric(cb, typ)
 		for i, ret := range rets {
+			// Let convertConst check representability as it does for repeated constants.
+			if numericConst && ret.CVal != nil && isUntyped(pkg, ret.Type) && isNumeric(cb, ret.Type) {
+				continue
+			}
 			if err := matchType(pkg, ret, typ, "assignment"); err != nil {
 				panic(err)
 			}

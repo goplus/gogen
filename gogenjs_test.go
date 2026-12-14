@@ -170,6 +170,31 @@ function main() {
 `)
 }
 
+func TestGenericFunctionArgument(t *testing.T) {
+	pkg := newMainPackage()
+	cmp := pkg.Import("cmp")
+	param := types.NewParam(token.NoPos, nil, "", types.Typ[types.Int])
+	result := types.NewParam(token.NoPos, nil, "", types.Typ[types.Bool])
+	sig := types.NewSignatureType(nil, nil, nil, types.NewTuple(param, param), types.NewTuple(result), false)
+	less := newParam(pkg, token.NoPos, "less", sig)
+	use := pkg.NewFunc(nil, "use", types.NewTuple(less), nil, false)
+	use.BodyStart(pkg).End()
+	pkg.NewFunc(nil, "main", nil, nil, false).BodyStart(pkg).
+		Val(use.Func).Val(cmp.Ref("Less")).Call(1).EndStmt().End()
+	domTestJS(t, pkg, `package main
+
+func use(less func(int, int) bool)
+func main()
+`, `import { Less } from "cmp";
+
+function use(less) {
+}
+function main() {
+	use(Less);
+}
+`)
+}
+
 func TestImport(t *testing.T) {
 	pkg := newMainPackage()
 	fmt := pkg.Import("fmt")

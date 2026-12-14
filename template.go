@@ -22,6 +22,7 @@ import (
 	"math/big"
 
 	"github.com/goplus/gogen/internal"
+	"github.com/goplus/gogen/internal/typeparams"
 )
 
 // ----------------------------------------------------------------------------
@@ -110,10 +111,12 @@ func AssignableTo(pkg *Package, V, T types.Type) bool {
 	return AssignableConv(pkg, V, T, nil)
 }
 
+// AssignableConv checks whether a value of type V can be assigned to T, including implicit conversions.
 func AssignableConv(pkg *Package, V, T types.Type, pv *Element) bool {
 	pkg.cb.ensureLoaded(V)
 	pkg.cb.ensureLoaded(T)
 	V, T = types.Unalias(V), types.Unalias(T)
+	src := V
 	switch v := V.(type) {
 	case *refType: // ref type
 		if t, ok := T.(*types.Pointer); ok {
@@ -137,8 +140,31 @@ func AssignableConv(pkg *Package, V, T types.Type, pv *Element) bool {
 	default:
 		V = getElemTypeIf(V, pv)
 	}
+	switch v := V.(type) {
+	case *TypeType, TyTypeEx, *TemplateSignature:
+		return false
+	case *types.Signature:
+		if IsTypeEx(v) || pv != nil && isBuiltinFuncValue(pv) {
+			return false
+		}
+		if v.TypeParams().Len() != 0 {
+			// An initializer can provide the signature needed to instantiate the function.
+			t, ok := T.(*types.Named)
+			return ok && pv != nil && pv.Val != nil && assignable(pkg, V, t, pv)
+		}
+	}
 	if types.AssignableTo(V, T) {
-		return assignableTo(V, T, pv)
+		var val constant.Value
+		if pv != nil {
+			val = pv.CVal
+		}
+		if v, ok := src.(*types.Basic); ok && v.Info()&types.IsUntyped != 0 && types.IsInterface(T) {
+			if _, ok := T.(*types.TypeParam); !ok {
+				// Use the original type before integral constants are matched as integers.
+				V, T = v, types.Default(v)
+			}
+		}
+		return assignableTo(V, T, val)
 	}
 	if t, ok := T.(*types.Named); ok {
 		ok = assignable(pkg, V, t, pv)
@@ -153,33 +179,61 @@ func AssignableConv(pkg *Package, V, T types.Type, pv *Element) bool {
 	return false
 }
 
-func assignableTo(V, T types.Type, pv *Element) bool {
-	if t, ok := T.Underlying().(*types.Basic); ok { // untyped type
-		if v, ok := V.Underlying().(*types.Basic); ok {
-			tkind, vkind := t.Kind(), v.Kind()
-			if vkind >= types.UntypedInt && vkind <= types.UntypedComplex {
-				if tkind <= types.Uintptr && pv != nil && outOfRange(tkind, pv.CVal) {
-					if debugMatch {
-						log.Printf("==> AssignableConv %v (%v): value is out of %v range", V, pv.CVal, T)
-					}
-					return false
-				}
-				if tkind >= types.UntypedInt && tkind <= types.UntypedComplex {
-					if vkind == tkind || vkind == types.UntypedRune {
-						return true
-					}
-					return tkind != types.UntypedRune && tkind > vkind
-				}
-				if vkind == types.UntypedFloat {
-					return tkind >= types.Float32
-				}
-				if vkind == types.UntypedComplex {
-					return tkind >= types.Complex64
-				}
-			}
+// isBuiltinFuncValue reports whether the expression names a predeclared function.
+func isBuiltinFuncValue(arg *Element) bool {
+	if denoted := getDenoted(unparen(arg.Val)); denoted != nil {
+		_, ok := denoted.Data.(*types.Builtin)
+		return ok
+	}
+	return false
+}
+
+// assignableTo checks the value of an untyped number after the type check succeeds.
+func assignableTo(V, T types.Type, val constant.Value) bool {
+	v, ok := V.Underlying().(*types.Basic)
+	if !ok || v.Info()&types.IsUntyped == 0 || v.Info()&types.IsNumeric == 0 {
+		return true
+	}
+
+	if param, ok := T.(*types.TypeParam); ok && val != nil {
+		return numericConstantFitsTypeSet(param, val)
+	}
+
+	t, ok := T.Underlying().(*types.Basic)
+	if !ok {
+		return true
+	}
+	tkind, vkind := t.Kind(), v.Kind()
+	if t.Info()&types.IsUntyped != 0 {
+		return vkind == tkind || vkind == types.UntypedRune || (tkind != types.UntypedRune && tkind > vkind)
+	}
+	if val != nil && t.Info()&types.IsNumeric != 0 {
+		fits := numericConstantFits(tkind, val)
+		if !fits && debugMatch {
+			log.Printf("==> AssignableConv %v (%v): value is not representable by %v", V, val, T)
+		}
+		return fits
+	}
+	return (vkind != types.UntypedFloat || tkind >= types.Float32) &&
+		(vkind != types.UntypedComplex || tkind >= types.Complex64)
+}
+
+// numericConstantFitsTypeSet checks representability for every type in a type parameter's constraint.
+func numericConstantFitsTypeSet(param *types.TypeParam, val constant.Value) bool {
+	terms, err := typeparams.StructuralTerms(param)
+	// The type check already excludes nonnumeric members of the actual type set.
+	for _, term := range terms {
+		t, ok := term.Type().Underlying().(*types.Basic)
+		if ok && t.Info()&types.IsNumeric != 0 && !numericConstantFits(t.Kind(), val) {
+			return false
 		}
 	}
-	return true
+	return err == nil
+}
+
+// numericConstantFits reports whether val is representable by a typed numeric kind.
+func numericConstantFits(kind types.BasicKind, val constant.Value) bool {
+	return val.Kind() == constant.Unknown || convertNumericConst(types.Typ[kind], val).Kind() != constant.Unknown
 }
 
 func outOfRange(tkind types.BasicKind, cval constant.Value) bool {
