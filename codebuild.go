@@ -1028,11 +1028,23 @@ func (p *CodeBuilder) MemberRef(name string, src ...ast.Node) *CodeBuilder {
 
 func (p *CodeBuilder) refMember(typ types.Type, name string, argVal target.Expr, src ast.Node, visited map[*types.Struct]none) MemberKind {
 	switch o := indirect(typ).(type) {
+	
 	case *types.Named:
-		if struc, ok := p.getUnderlying(o).(*types.Struct); ok {
-			if p.fieldRef(argVal, struc, name, src, visited) {
+		switch u := p.getUnderlying(o).(type) {
+		case *types.Struct:
+			if p.fieldRef(argVal, u, name, src, visited) {
 				return MemberField
 			}
+		case *types.Map:
+			if key, ok := u.Key().(*types.Basic); !ok || (key.Info()&types.IsString) == 0 {
+				break
+			}
+			tyRet := &refType{typ: u.Elem()}
+			elem := &internal.Elem{
+				Val: &target.IndexExpr{X: argVal, Index: stringLit(name)}, Type: tyRet, Src: src,
+			}
+			p.stk.Ret(1, elem)
+			return MemberField
 		}
 	case *types.Struct:
 		if p.fieldRef(argVal, o, name, src, visited) {
