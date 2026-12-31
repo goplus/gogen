@@ -62,3 +62,34 @@ func TestValidTypeGo128UnionAndGenericCycles(t *testing.T) {
 		t.Fatalf("generic cycle errors = %v", errs[before:])
 	}
 }
+
+func TestValidTypeGo128Diagnostic(t *testing.T) {
+	for _, mode := range []string{"default", "callback"} {
+		t.Run(mode, func(t *testing.T) {
+			var reports []any
+			var conf *Config
+			if mode == "callback" {
+				conf = &Config{HandleErr: func(err error) { reports = append(reports, err) }}
+			}
+			pkg := NewPackage("", "p", conf)
+			pos := pkg.Fset.AddFile("cycle.go", -1, 16).Pos(5)
+			a := types.NewNamed(types.NewTypeName(pos, pkg.Types, "A", nil), nil, nil)
+			a.SetUnderlying(types.NewArray(a, 1))
+			if mode == "default" {
+				func() {
+					defer func() { reports = append(reports, recover()) }()
+					pkg.ValidType(a)
+				}()
+			} else {
+				pkg.ValidType(a)
+			}
+			if len(reports) != 1 {
+				t.Fatalf("got %d diagnostics, want 1", len(reports))
+			}
+			e, ok := reports[0].(types.Error)
+			if !ok || e.Fset != pkg.Fset || e.Pos != pos || e.Msg != "invalid recursive type: A refers to itself" {
+				t.Fatalf("unexpected diagnostic: %#v", reports[0])
+			}
+		})
+	}
+}

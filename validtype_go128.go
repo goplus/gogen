@@ -9,7 +9,6 @@
 package gogen
 
 import (
-	"fmt"
 	"go/types"
 	"strings"
 )
@@ -98,15 +97,18 @@ func (pkg *Package) reportInvalidRecursiveType(t *types.Named, path []*types.Nam
 		}
 	}
 	cycle := path[start:]
-	parts := make([]string, 0, len(cycle))
+	parts := make([]string, 0, len(cycle)+1)
 	for _, p := range cycle {
 		parts = append(parts, p.Obj().Name())
 	}
-	if len(parts) == 1 {
+	if len(cycle) == 1 {
+		parts = append(parts, "itself")
+	} else {
 		parts = append(parts, parts[0])
 	}
-	msg := fmt.Sprintf("invalid recursive type: %s", strings.Join(parts, " refers to "))
-	if pkg != nil && pkg.conf != nil && pkg.conf.HandleErr != nil {
-		pkg.conf.HandleErr(fmt.Errorf("%s", msg))
-	}
+	pkg.cb.handleErr(types.Error{
+		Fset: pkg.Fset,
+		Pos:  t.Obj().Pos(),
+		Msg:  "invalid recursive type: " + strings.Join(parts, " refers to "),
+	})
 }
