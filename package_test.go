@@ -668,7 +668,7 @@ func TestCodeBuilderConstantBuiltins(t *testing.T) {
 		{"TypedTailMin", "min(1, 2, float32(0.25))"},
 		{"TypedTailMax", "max(1, 2, float32(2.5))"},
 		{"TypedTailInt", "min(1, 2, uint8(3))"},
-		{"TypedTailString", `min("B", "C", string(65))`},
+		{"TypedTailString", `min("B", "C", string('A'))`},
 		{"LargeUntypedMin", "min(1, 1<<120)"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -717,9 +717,9 @@ func TestConstStringConversion(t *testing.T) {
 		{"IntegralFloat", "int", "string", 65.0, "A"},
 		{"NegativeInteger", "int64", "string", -1, "\ufffd"},
 		{"LargeUnsignedInteger", "uint64", "string", &ast.BasicLit{Kind: token.INT, Value: "0xffffffffffffffff"}, "\ufffd"},
-		{"DefinedString", "", "Text", 65, "A"},
-		{"StringAlias", "", "StringAlias", 65, "A"},
-		{"DefinedStringAlias", "", "TextAlias", 65, "A"},
+		{"DefinedString", "rune", "Text", 65, "A"},
+		{"StringAlias", "byte", "StringAlias", 65, "A"},
+		{"DefinedStringAlias", "rune", "TextAlias", 65, "A"},
 		{"StringConstant", "", "string", "ab\x00c", "ab\x00c"},
 		{"DefinedStringConstant", "", "Text", "ab\x00c", "ab\x00c"},
 		{"StringToString", "Text", "string", "ab\x00c", "ab\x00c"},
@@ -749,7 +749,9 @@ func TestConstStringConversion(t *testing.T) {
 			if tt.from != "" {
 				cb.Call(1)
 			}
-			cb.Call(1)
+			if !checkStringConversion(t, cb, cb.Get(-1).Type, to) {
+				return
+			}
 			result := cb.Get(-1)
 			if result.Type != to {
 				t.Fatalf("type = %v, want %v", result.Type, to)

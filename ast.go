@@ -925,6 +925,12 @@ retry:
 				tyRet = types.Typ[types.UntypedBool]
 			} else if typ.Info()&types.IsInteger != 0 {
 				tyRet = types.Typ[types.UntypedInt]
+				if op, ok := fnType.(*TemplateSignature); ok && op.isOp() {
+					// A shift takes its type only from the left operand.
+					if args[0].Type == types.Typ[types.UntypedRune] || len(args) == 2 && binaryOpKinds[op.tok()] != binaryOpShift && args[1].Type == types.Typ[types.UntypedRune] {
+						tyRet = types.Typ[types.UntypedRune]
+					}
+				}
 			} else if typ.Info()&types.IsFloat != 0 {
 				tyRet = types.Typ[types.UntypedFloat]
 			} else if typ.Info()&types.IsComplex != 0 {
@@ -1077,6 +1083,10 @@ func matchTypeCast(pkg *Package, typ types.Type, fn *internal.Elem, args []*inte
 					}
 				}
 			}
+		}
+		// Do not emit an integer-to-string cast rejected by this Go version.
+		if t, ok := getUnderlying(pkg, typ).(*types.Basic); ok && t.Info()&types.IsString != 0 && isNormalInt(&pkg.cb, arg) {
+			return nil, pkg.cb.newCodeErrorf(getSrcPos(arg.Src), getSrcEnd(arg.Src), "cannot convert %v to type %v", arg.Type, typ)
 		}
 	case 0:
 		// T() means to return zero value of T

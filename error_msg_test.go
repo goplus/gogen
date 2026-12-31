@@ -260,8 +260,8 @@ func TestErrConstantComplexComparison(t *testing.T) {
 	for _, tt := range []struct {
 		name, expression, diagnostic string
 	}{
-		{"ConvertedString", "2i < string(65)", "mismatched types untyped complex and string"},
-		{"ConvertedStringReversed", "string(65) >= 2i", "mismatched types string and untyped complex"},
+		{"ConvertedString", "2i < string('A')", "mismatched types untyped complex and string"},
+		{"ConvertedStringReversed", "string('A') >= 2i", "mismatched types string and untyped complex"},
 		{"TypedString", `2i <= string("A")`, "mismatched types untyped complex and string"},
 		{"NonOrderableComplex", "complex64(1) < complex64(2)", "operator < not defined on complex64"},
 	} {
@@ -1517,7 +1517,7 @@ func TestErrMinMaxConstantArgs(t *testing.T) {
 	for _, tt := range []struct {
 		name, expression, diagnostic string
 	}{
-		{"MixedString", `min(string(65), "B", 1)`, "mismatched types string and untyped int"},
+		{"MixedString", `min(string('A'), "B", 1)`, "mismatched types string and untyped int"},
 		{"MixedTypedNumbers", "max(int8(1), int8(2), uint8(3))", "mismatched types int8 and uint8"},
 		{"OverflowingTail", "min(int8(1), int8(2), 256)", "cannot convert constant 256 to type int8"},
 		{"OverflowingHead", "min(256, 1, uint8(2))", "cannot convert constant 256 to type uint8"},
