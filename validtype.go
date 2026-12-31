@@ -1,3 +1,6 @@
+//go:build !go1.28
+// +build !go1.28
+
 /*
  Copyright 2024 The XGo Authors (xgo.dev)
  Licensed under the Apache License, Version 2.0 (the "License");

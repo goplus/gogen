@@ -176,6 +176,21 @@ func doDomTest(t *testing.T, pkg *gogen.Package, expected string, fname string) 
 	}
 }
 
+func checkStringConversion(t *testing.T, cb *gogen.CodeBuilder, from, to types.Type) bool {
+	t.Helper()
+	err := cb.CallWithEx(1, 1, 0)
+	if !types.ConvertibleTo(from, to) {
+		if _, ok := err.(*gogen.CodeError); !ok {
+			t.Fatalf("conversion from %v to %v: got %v, want a CodeError", from, to, err)
+		}
+		return false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return true
+}
+
 func TestCodeBuilderCallStringConversion(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
@@ -207,7 +222,9 @@ func TestCodeBuilderCallStringConversion(t *testing.T) {
 			operand := types.NewConst(token.NoPos, pkg.Types, "codepoint", types.Typ[types.UntypedInt], value)
 			cb := pkg.CB().Typ(types.Typ[types.String]).Val(operand)
 			arg := cb.Get(-1)
-			cb.Call(1)
+			if !checkStringConversion(t, cb, operand.Type(), types.Typ[types.String]) {
+				return
+			}
 			result := cb.Get(-1)
 			if result.Type != types.Typ[types.String] {
 				t.Fatalf("type = %v, want string", result.Type)
@@ -248,7 +265,10 @@ func TestCodeBuilderCallStringConversionValues(t *testing.T) {
 			} else {
 				operand = types.NewConst(token.NoPos, pkg.Types, "value", tt.typ, tt.cval)
 			}
-			cb := pkg.CB().Typ(types.Typ[types.String]).Val(operand).Call(1)
+			cb := pkg.CB().Typ(types.Typ[types.String]).Val(operand)
+			if !checkStringConversion(t, cb, operand.Type(), types.Typ[types.String]) {
+				return
+			}
 			result := cb.Get(-1)
 			if result.Type != types.Typ[types.String] {
 				t.Fatalf("type = %v, want string", result.Type)
@@ -322,7 +342,7 @@ func TestCodeBuilderCallConstantConversion(t *testing.T) {
 
 func TestCodeBuilderCallChainedStringConversion(t *testing.T) {
 	pkg := newMainPackage()
-	cb := pkg.CB().Typ(types.Typ[types.String]).Typ(types.Typ[types.Int]).Typ(types.Typ[types.Float32]).
+	cb := pkg.CB().Typ(types.Typ[types.String]).Typ(types.Typ[types.Rune]).Typ(types.Typ[types.Float32]).
 		Val(&ast.BasicLit{Kind: token.FLOAT, Value: "65.0000001"}).Call(1).Call(1).Call(1)
 	result := cb.Get(-1)
 	if result.Type != types.Typ[types.String] {
@@ -448,7 +468,11 @@ func TestCodeBuilderConstantExpression(t *testing.T) {
 		{"TypedFloat32", "float32(1e8) + float32(0.5) - float32(1e8)"},
 		{"TypedFloat64", "float64(1e16) + float64(0.5) - float64(1e16)"},
 		{"WidenedInteger", "int8(int(float32(16777216) + float32(1) - float32(16777216) + float32(127)))"},
-		{"TypedString", "string(int(float32(65.0000001)))"},
+		{"TypedString", "string(rune(float32(65.0000001)))"},
+		{"UnaryRuneString", "string(-'A')"},
+		{"BinaryRuneString", "string(1 + 'A')"},
+		{"ShiftedRuneString", "string('A' << 1)"},
+		{"RuneShiftCount", "1 << '\\x01'"},
 		{"TypedComplex", "complex64(1) + complex64(2)"},
 		{"UntypedPrecision", "1e100 + 1 - 1e100"},
 		{"UntypedShift", "1 << uint(3)"},
@@ -457,7 +481,7 @@ func TestCodeBuilderConstantExpression(t *testing.T) {
 		{"TypedComparison", "float32(0.1) == 0.1"},
 		{"TypedOrderedComparison", "float32(0.1) < 0.1"},
 		{"UntypedOrderedComparison", "9007199254740992 < 9007199254740993.0"},
-		{"StringOrderedComparison", `string(65) < "B"`},
+		{"StringOrderedComparison", `string('A') < "B"`},
 		{"UntypedStringAddition", `"A" + "B"`},
 		{"TypedMixedAddition", "float32(1) + 0.0000000596046478"},
 		{"RoundedNonzeroDivisor", "float32(1e-30) / 1e-40"},
@@ -471,6 +495,10 @@ func TestCodeBuilderConstantExpression(t *testing.T) {
 			}
 			want, err := types.Eval(fset, nil, token.NoPos, tt.expression)
 			if err != nil {
+				if tt.name == "Int64DivisionBoundary" {
+					testConstantBinaryError(t, tt.expression, "cannot convert constant 9223372036854775808 to type int64")
+					return
+				}
 				t.Fatal(err)
 			}
 			pkg := newMainPackage()
@@ -576,8 +604,8 @@ func TestCodeBuilderConstantBinaryErrors(t *testing.T) {
 		name, expression, diagnostic string
 	}{
 		{"MixedKinds", `1 > "A"`, "mismatched types untyped int and untyped string"},
-		{"MixedStringAddition", "string(65) + 1", "mismatched types string and untyped int"},
-		{"ReversedStringAddition", "1 + string(65)", "mismatched types untyped int and string"},
+		{"MixedStringAddition", "string('A') + 1", "mismatched types string and untyped int"},
+		{"ReversedStringAddition", "1 + string('A')", "mismatched types untyped int and string"},
 		{"MixedTypedNumbers", "int32(1) < int64(2)", "mismatched types int32 and int64"},
 		{"NonOrderableBool", "true < false", "operator < not defined on untyped bool"},
 	} {

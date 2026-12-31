@@ -45,7 +45,7 @@ func StringLit(v string) *js.BasicLit {
 }
 
 func RuneLit(v rune) *js.BasicLit {
-	panic("todo RuneLit")
+	return &js.BasicLit{Kind: token.FLOAT, Value: strconv.FormatInt(int64(v), 10)}
 }
 
 func FloatLit(v float64) *js.BasicLit {
@@ -75,6 +75,12 @@ var (
 func ElemFromBasicLit(v *ast.BasicLit, src ast.Node) *internal.Elem {
 	var lit *js.BasicLit
 	switch v.Kind {
+	case token.CHAR:
+		value, ok := constant.Int64Val(constant.MakeFromLiteral(v.Value, token.CHAR, 0))
+		if !ok {
+			panic("invalid rune literal: " + v.Value)
+		}
+		lit = RuneLit(rune(value))
 	case token.STRING:
 		lit = &js.BasicLit{Kind: token.STRING, Value: v.Value}
 	case token.INT, token.FLOAT:

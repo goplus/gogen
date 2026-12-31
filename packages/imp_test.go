@@ -106,6 +106,9 @@ type ImportConfig struct {
 
 func TestImportResult(t *testing.T) {
 	testutil.FromDir(t, "", "./_testdata", func(t *testing.T, pkgDir string) {
+		if filepath.Base(pkgDir) == "gomod" {
+			t.Setenv("GOWORK", filepath.Join(pkgDir, "go.work"))
+		}
 		file := filepath.Join(pkgDir, "in.cfg")
 		b, err := os.ReadFile(file)
 		if err != nil {
